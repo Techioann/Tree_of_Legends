@@ -4,6 +4,7 @@
 #include "Components/ActorComponent.h"
 #include "Engine/HitResult.h"
 #include "Engine/DataTable.h"
+#include "Engine/NetSerialization.h"
 #include "UObject/ObjectKey.h"
 #include "TOLCutMeshData.h"
 #include "TOLCutTraceComponent.generated.h"
@@ -97,6 +98,7 @@ class TREE_OF_LEGENDS_API UTOLCutTraceComponent : public UActorComponent
 public:
 	UTOLCutTraceComponent();
 	virtual void BeginPlay() override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
 	/** Optional per-mesh overrides (exact Static Mesh references). Normally leave empty: trees are
 	 * configured by TreeTable rows, and resolved rows are appended here at runtime. */
@@ -133,13 +135,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cutting|Geometry")
 	bool bCutOnValidTrace = true;
 
-	/** Uses the existing DT_Axe schema: chop damage and require level (prototype tier). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cutting|Axe")
+	/** Uses the existing DT_Axe schema: chop damage and require level (prototype tier). Replicated (the server
+	 * equips; every machine shows the row's mesh and material on the "Axe" component). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, ReplicatedUsing=OnRep_AxeData, Category="Cutting|Axe")
 	FDataTableRowHandle AxeData;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cutting|Material")
 	FDataTableRowHandle DefaultTreeData;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cutting|Axe", meta=(ClampMin="0.0"))
+	/** Server authoritative; replicated to the owning player (axe HUD). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Replicated, Category="Cutting|Axe", meta=(ClampMin="0.0"))
 	double ToolDurability = 100.0;
+	/** Durability a newly bought axe starts with. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cutting|Axe", meta=(ClampMin="1.0"))
+	double NewAxeDurability = 100.0;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cutting|Axe", meta=(ClampMin="0.0"))
 	double DurabilityLossPerHit = 1.0;
 	/** Each missing tier multiplies progress by this factor, without integer rounding. */
@@ -193,9 +200,26 @@ public:
 	/** Adds progress and spends durability once. Geometry changes only at the threshold. */
 	UFUNCTION(BlueprintCallable, Category="Cutting|Progress")
 	bool ApplyChop(const FTOLCutTraceResult& Cut, FTOLChopResult& OutResult);
-	/** Inventory/Blueprint runtime entry point; equipping explicitly supplies saved durability. */
+	/** Inventory/Blueprint runtime entry point; equipping explicitly supplies saved durability. Server only in
+	 * multiplayer (clients buy through BuyAxe). Also shows the row's Mesh/Material on the "Axe" component. */
 	UFUNCTION(BlueprintCallable, Category="Cutting|Axe")
 	bool EquipAxe(FDataTableRowHandle Row, double RemainingDurability);
+
+	/** Shop: pays the row's Cost from BPC_PlayerStats "Money Current" and equips the axe (on the server). */
+	UFUNCTION(BlueprintCallable, Category="Cutting|Axe")
+	void BuyAxe(FDataTableRowHandle Row);
+
+	/** Shows (axe in hand) or hides (empty hand) the "Axe" component on every machine. */
+	UFUNCTION(BlueprintCallable, Category="Cutting|Axe")
+	void SetAxeInHand(bool bInHand);
+
+	/** Multiplayer: a client's chop, traced again on the server from the client's view. */
+	UFUNCTION(Server, Reliable)
+	void ServerChop(FVector_NetQuantize100 TraceStart, FVector_NetQuantizeNormal Direction);
+	UFUNCTION(Server, Reliable)
+	void ServerSetAxeInHand(bool bInHand);
+	UFUNCTION(Server, Reliable)
+	void ServerBuyAxe(FDataTableRowHandle Row);
 	/** Applies to future activations only; never reprices existing trees/fragments. */
 	UFUNCTION(BlueprintCallable, Category="Cutting|Value")
 	bool SetDormantTreeUnitPrice(UStaticMesh* Model, int64 PricePerM3Minor);
@@ -215,6 +239,18 @@ public:
 	bool FindTreeModel(UStaticMesh* Mesh, FTOLTreeMeshConfiguration& OutModel) const;
 
 private:
+	/** Axe in hand, as seen by everyone else (the owner applies its own toggles immediately). */
+	UPROPERTY(ReplicatedUsing=OnRep_AxeInHand)
+	bool bNetAxeInHand = true;
+	UFUNCTION()
+	void OnRep_AxeInHand();
+	UFUNCTION()
+	void OnRep_AxeData();
+	void ApplyAxeVisual();
+	/** Trace from a view and apply the chop (server / standalone). */
+	bool TraceAndChop(const FVector& TraceStart, const FVector& TraceEnd, FTOLCutTraceResult& OutResult);
+	double LastServerChopTime = -1.0;
+
 	/** Fills empty AxeData/DefaultTreeData tables from UTOLCutSettings; reports loudly if the axe row is missing. */
 	void ResolveDefaultTables();
 	/** Explicit profile, else a profile built from TreeTable (and cached). INDEX_NONE = not a tree or ambiguous. */

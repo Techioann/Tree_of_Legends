@@ -57,12 +57,46 @@ struct FTOLActiveCut
 	double RequiredProgress = 1.0;
 };
 
-/** Optional authored centerlines; generated from straight mesh rails when absent. */
+/**
+ * Optional authored centerlines; generated from straight mesh rails when absent.
+ *
+ * Multiplayer: only the server cuts. Each piece has a NetId; NetRevision goes up whenever its geometry changes, and
+ * the server streams the piece's geometry snapshot to every client (UTOLForestNetSubsystem / UTOLPlayerForestComponent),
+ * which rebuilds the same mesh on the replicated actor. Cut progress (grooves) replicates as NetActiveCuts.
+ */
 UCLASS(ClassGroup=(Cutting), meta=(BlueprintSpawnableComponent))
 class TREE_OF_LEGENDS_API UTOLCutMeshData : public UActorComponent
 {
 	GENERATED_BODY()
 public:
+	UTOLCutMeshData();
+	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	/** Stable id of this piece across the network (server assigned). */
+	UPROPERTY(ReplicatedUsing=OnRep_NetId, Transient)
+	FGuid NetId;
+	/** Geometry version; 0 = untouched level tree that every machine builds itself. */
+	UPROPERTY(ReplicatedUsing=OnRep_NetRevision, Transient)
+	int32 NetRevision = 0;
+	/** Server copy of ActiveCuts for clients (snapshots may arrive later than newer cut progress). */
+	UPROPERTY(ReplicatedUsing=OnRep_NetActiveCuts, Transient)
+	TArray<FTOLActiveCut> NetActiveCuts;
+	/** Client: revision of the snapshot that was applied to this piece. */
+	int32 AppliedNetRevision = 0;
+
+	/** Server: geometry changed (cut, activation, loaded from a save); clients get a new snapshot. */
+	void PublishNetGeometry();
+	/** Server: cut progress changed. */
+	void PublishNetCuts();
+
+	/** Server: the player who last cut or carried this piece (gets the money when it is sold). */
+	void SetLastHolder(class APawn* Pawn);
+	/** The player credited for selling Piece: last carrier/cutter, else the first local player. */
+	UFUNCTION(BlueprintPure, Category="Cutting|Value", meta=(DefaultToSelf="Piece"))
+	static class APawn* GetCreditedPawn(AActor* Piece);
+
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Cutting|Model")
 	FTOLTreeMeshConfiguration Model;
 	UPROPERTY(Transient, BlueprintReadOnly, Category="Cutting|Validation")
@@ -134,11 +168,20 @@ public:
 	class UProceduralMeshComponent* GetBoundMesh() const { return BoundMesh.Get(); }
 
 private:
+	/** Save games read and restore the binding below (TOLWorldSave.cpp). */
+	friend struct FTOLCutMeshDataSaveAccess;
 	static TArray<FTOLCutSegment> DetectSegments(class UProceduralMeshComponent* Mesh);
 	static bool ValidateSegments(const TArray<FTOLCutSegment>& InSegments,
 		class UProceduralMeshComponent* Mesh, FString& OutError);
 	uint32 ConfigurationHash() const;
 	bool CheckBinding(class UProceduralMeshComponent* Mesh);
+	UFUNCTION()
+	void OnRep_NetId();
+	UFUNCTION()
+	void OnRep_NetRevision();
+	UFUNCTION()
+	void OnRep_NetActiveCuts();
+	TWeakObjectPtr<class APawn> LastHolder;
 	UPROPERTY(Transient)
 	TObjectPtr<class UStaticMesh> BoundSourceMesh;
 	UPROPERTY(Transient)

@@ -1,6 +1,12 @@
 #include "TOLCutMeshData.h"
 #include "ProceduralMeshComponent.h"
 #include "TOLCutValuation.h"
+#include "Net/UnrealNetwork.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
+#include "Engine/World.h"
+#include "TOLForestNet.h"
+#include "TOLWorldSave.h"
 
 bool UTOLCutMeshData::MeasureMeshVolume(UProceduralMeshComponent* Mesh,double& OutVolumeM3,FString& OutError)
 {
@@ -411,3 +417,94 @@ FVector UTOLCutMeshData::GetTrunkAxis(const FVector& LegacyAxis) const
 	return bModelConfigured ? Model.TrunkAxisLocal.GetSafeNormal() : LegacyAxis.GetSafeNormal();
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Multiplayer
+
+
+UTOLCutMeshData::UTOLCutMeshData()
+{
+	SetIsReplicatedByDefault(true);
+}
+
+void UTOLCutMeshData::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(UTOLCutMeshData, NetId);
+	DOREPLIFETIME(UTOLCutMeshData, NetRevision);
+	DOREPLIFETIME(UTOLCutMeshData, NetActiveCuts);
+}
+
+void UTOLCutMeshData::BeginPlay()
+{
+	Super::BeginPlay();
+	AActor* Owner = GetOwner();
+	if (Owner && GetOwnerRole() != ROLE_Authority && !Owner->IsNetStartupActor())
+	{
+		// A tree or log the server spawned: invisible until its geometry snapshot arrives (a BP tree would
+		// otherwise briefly show its default model, a log would be an empty body).
+		if (AppliedNetRevision == 0)
+		{
+			Owner->SetActorHiddenInGame(true);
+			Owner->SetActorEnableCollision(false);
+		}
+	}
+	if (UTOLForestNetSubsystem* Forest = UTOLForestNetSubsystem::Get(this)) Forest->RegisterPiece(this);
+}
+
+void UTOLCutMeshData::EndPlay(const EEndPlayReason::Type Reason)
+{
+	if (UTOLForestNetSubsystem* Forest = UTOLForestNetSubsystem::Get(this)) Forest->UnregisterPiece(this);
+	Super::EndPlay(Reason);
+}
+
+void UTOLCutMeshData::PublishNetGeometry()
+{
+	if (GetOwnerRole() != ROLE_Authority) return;
+	UTOLForestNetSubsystem* Forest = UTOLForestNetSubsystem::Get(this);
+	if (Forest && !NetId.IsValid()) Forest->RegisterPiece(this);
+	++NetRevision;
+	NetActiveCuts = ActiveCuts;
+	if (Forest) Forest->OnPieceGeometryChanged(this);
+	if (AActor* Owner = GetOwner()) Owner->ForceNetUpdate();
+}
+
+void UTOLCutMeshData::PublishNetCuts()
+{
+	if (GetOwnerRole() != ROLE_Authority) return;
+	NetActiveCuts = ActiveCuts;
+	if (AActor* Owner = GetOwner()) Owner->ForceNetUpdate();
+}
+
+void UTOLCutMeshData::OnRep_NetId()
+{
+	if (UTOLForestNetSubsystem* Forest = UTOLForestNetSubsystem::Get(this)) Forest->RegisterPiece(this);
+}
+
+void UTOLCutMeshData::OnRep_NetRevision()
+{
+	if (UTOLForestNetSubsystem* Forest = UTOLForestNetSubsystem::Get(this)) Forest->TryApply(this);
+}
+
+void UTOLCutMeshData::OnRep_NetActiveCuts()
+{
+	// A spawned piece without its first snapshot has no geometry to draw grooves on: TryApply copies them later.
+	if (NetRevision > 0 && AppliedNetRevision == 0) return;
+	ActiveCuts = NetActiveCuts;
+	UTOLWorldStateSubsystem::RefreshNetMarks(this);
+}
+
+void UTOLCutMeshData::SetLastHolder(APawn* Pawn)
+{
+	if (Pawn) LastHolder = Pawn;
+}
+
+APawn* UTOLCutMeshData::GetCreditedPawn(AActor* Piece)
+{
+	const UTOLCutMeshData* Data = Piece ? Piece->FindComponentByClass<UTOLCutMeshData>() : nullptr;
+	if (Data && Data->LastHolder.IsValid()) return Data->LastHolder.Get();
+	// Nobody touched it (e.g. it rolled onto the plate after a save load): the host / single player.
+	const UWorld* World = Piece ? Piece->GetWorld() : nullptr;
+	const APlayerController* First = World ? World->GetFirstPlayerController() : nullptr;
+	return First ? First->GetPawn() : nullptr;
+}

@@ -4,6 +4,7 @@
 #include "Components/ActorComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/HitResult.h"
+#include "Engine/NetSerialization.h"
 #include "InputCoreTypes.h"
 #include "TOLCutTraceComponent.h"
 #include "TOLGrabComponent.generated.h"
@@ -18,7 +19,13 @@ struct FInputActionValue;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FTOLGrabChanged, UPrimitiveComponent*, Component, bool, bGrabbed);
 
-/** Single-player physical carry prototype. Reuses the character's existing handle and input assets. */
+/**
+ * Physical carry. Reuses the character's existing handle and input assets.
+ *
+ * Multiplayer: logs are simulated by the server, so the server holds them with its physics handle. A client keeps
+ * the input, camera limits, hold distance and rotation local and sends the resulting hold target to the server
+ * every frame; the server confirms the grab through HeldComponent (replicated to the owner).
+ */
 UCLASS(ClassGroup=(Gameplay), meta=(BlueprintSpawnableComponent))
 class TREE_OF_LEGENDS_API UTOLGrabComponent : public UActorComponent
 {
@@ -28,6 +35,16 @@ public:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* TickFunction) override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	UFUNCTION(Server, Reliable)
+	void ServerGrab(UPrimitiveComponent* Component, FName Bone, FVector_NetQuantize10 ImpactPoint, FVector_NetQuantize10 View, FVector_NetQuantizeNormal ViewDirection);
+	UFUNCTION(Server, Reliable)
+	void ServerRelease();
+	UFUNCTION(Server, Unreliable)
+	void ServerSetHoldTarget(FVector_NetQuantize10 Target, FRotator Rotation);
+	UFUNCTION(Client, Reliable)
+	void ClientGrabRejected();
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Input")
 	TObjectPtr<UInputAction> GrabAction;
@@ -93,9 +110,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Debug")
 	bool bShowStatus = true;
 
-	UPROPERTY(Transient, BlueprintReadOnly, Category="Grab")
+	/** Held by the server's handle (standalone/host: the local one). Replicated to the owning player. */
+	UPROPERTY(Transient, BlueprintReadOnly, ReplicatedUsing=OnRep_HeldComponent, Category="Grab")
 	TObjectPtr<UPrimitiveComponent> HeldComponent;
-	UPROPERTY(Transient, BlueprintReadOnly, Category="Grab")
+	UPROPERTY(Transient, BlueprintReadOnly, Replicated, Category="Grab")
 	float HeldMassKg = 0.f;
 	UPROPERTY(Transient, BlueprintReadOnly, Category="Grab")
 	float HoldDistance = 0.f;
@@ -154,6 +172,40 @@ private:
 	float OldInterpolationSpeed = 0;
 	bool bOldInterpolate = false;
 	bool bOwnsHandle = false;
+
+	// --- multiplayer ---
+	UFUNCTION()
+	void OnRep_HeldComponent();
+	bool IsLocalOwner() const;
+	/** Validates a grab and attaches the handle (server / standalone). View = the grabbing player's camera. */
+	bool GrabWithHandle(const FHitResult& Hit, const FVector& View, const FVector& ViewDirection);
+	/** Takes Component into the physics handle with mass scaled drive settings (old settings kept for DetachHandle). */
+	bool AttachHandle(UPrimitiveComponent* Component, FName Bone, const FVector& Point);
+	void DetachHandle();
+	/** Carry effects on the player's own machine: walk/jump limits, carry input context, local tick. */
+	void BeginLocalCarry(UPrimitiveComponent* Component, const FVector& GrabPoint);
+	void EndLocalCarry();
+	void ApplyCarryMovement(float Mass);
+	void RestoreCarryMovement();
+	/** Glides/limits the hold point from the local view (camera swing limit included) into TargetLocation. */
+	void UpdateHoldTarget(float DeltaTime, const FVector& View, const FRotator& Rotation, const UPrimitiveComponent* Held);
+	/** Something is carried on this machine (authority: held by the handle; client: confirmed by the server). */
+	bool IsCarrying() const;
+	double LastTargetSendTime = 0.0;
+	void ApplyHandleTarget(float DeltaTime);
+	void TickServerRemote(float DeltaTime);
+	void TickClientCarry(float DeltaTime);
+	/** Client: carry state is active here (the server holds the body). */
+	bool bLocalCarry = false;
+	/** Client: grab sent, waiting for the server. */
+	bool bGrabRequested = false;
+	FVector RequestedGrabPoint = FVector::ZeroVector;
+	TWeakObjectPtr<UPrimitiveComponent> LocalHeld;
+	/** Server: latest hold target sent by a remote holder. */
+	FVector NetTarget = FVector::ZeroVector;
+	FQuat NetRotation = FQuat::Identity;
+	bool bHasNetTarget = false;
+
 	void UpdateInputBinding();
 	void UnbindInput();
 	bool GetPlayerView(FVector& Location, FRotator& Rotation) const;

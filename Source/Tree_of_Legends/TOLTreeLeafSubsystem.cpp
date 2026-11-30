@@ -1,6 +1,7 @@
 #include "TOLTreeLeafSubsystem.h"
 #include "TOLCutMeshData.h"
 #include "TOLCutSettings.h"
+#include "TOLWorldSave.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -33,6 +34,17 @@ namespace
 		Leaf->RegisterComponent();
 		Parent->GetOwner()->AddInstanceComponent(Leaf);
 	}
+}
+
+UStaticMeshComponent* TOLCutRestore::AddLeaf(UPrimitiveComponent* Parent, UStaticMesh* Mesh, UMaterialInterface* Material,
+	const FTransform& Relative)
+{
+	if (!IsValid(Parent) || !Parent->GetOwner() || !Mesh) return nullptr;
+	UStaticMeshComponent* Leaf=NewObject<UStaticMeshComponent>(Parent->GetOwner(),NAME_None,RF_Transient);
+	Leaf->SetMobility(EComponentMobility::Movable);
+	ConfigureLeaf(Leaf,Mesh,Material);
+	Attach(Leaf,Parent,Relative);
+	return Leaf;
 }
 
 bool UTOLTreeLeafSubsystem::ResolveAssets()

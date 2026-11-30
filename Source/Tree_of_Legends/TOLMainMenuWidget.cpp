@@ -7,7 +7,9 @@
 #include "Components/TextBlock.h"
 #include "InputCoreTypes.h"
 #include "TOLGameUserSettings.h"
+#include "TOLSaveMenuButtons.h"
 #include "TOLSettingsWidget.h"
+#include "TOLMultiplayerMenuWidget.h"
 
 namespace
 {
@@ -38,6 +40,10 @@ void UTOLMainMenuWidget::NativeConstruct()
 	if (!IsDesignTime() && !SettingsButtonName.IsNone() && WidgetTree)
 		if (UButton* SettingsButton = Cast<UButton>(WidgetTree->FindWidget(SettingsButtonName)))
 			SettingsButton->OnClicked.AddUniqueDynamic(this, &UTOLMainMenuWidget::OpenSettings);
+	// B_SaveGame / B_LoadGame / B_Continue, when the menu has them.
+	UTOLSaveMenuButtons::BindTo(this);
+	// B_Host / B_Join (main menu) and B_Players (pause menu) open the Steam multiplayer screen.
+	UTOLMultiplayerMenuButtons::BindTo(this);
 }
 
 void UTOLMainMenuWidget::CollectWidgets()

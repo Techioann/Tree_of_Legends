@@ -49,6 +49,20 @@ namespace
 		Out=float(FMath::Clamp(Current/Maximum,0.0,1.0));
 		return true;
 	}
+
+	// How fast (cm/s^2) horizontal air speed above the walk speed bleeds off when nobody pays for it with stamina.
+	// Air has no braking by default, so without this a sprint jump keeps sprint speed for free (bunny hopping).
+	constexpr float UnpaidAirSpeedFalloff=2000.f;
+
+	void LimitUnpaidAirSpeed(UCharacterMovementComponent& Move, float DeltaTime)
+	{
+		const float Limit=Move.MaxWalkSpeed;
+		const float Speed=FVector2D(Move.Velocity.X,Move.Velocity.Y).Size();
+		if (Limit<=0.f || Speed<=Limit) return;
+		const float Scale=FMath::Max(Limit,Speed-UnpaidAirSpeedFalloff*DeltaTime)/Speed;
+		Move.Velocity.X*=Scale;
+		Move.Velocity.Y*=Scale;
+	}
 }
 
 UTOLSprintComponent::UTOLSprintComponent()
@@ -136,8 +150,15 @@ void UTOLSprintComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	const bool bHasStamina=StatsObject && ReadStat(StatsObject,StaminaName,Stamina) &&
 		ReadStat(StatsObject,MaxStaminaName,MaxStamina) && MaxStamina>0;
 
+	const ACharacter* Character=Cast<ACharacter>(GetOwner());
+	UCharacterMovementComponent* Move=Character ? Character->GetCharacterMovement() : nullptr;
+	const bool bAirborne=Move && Move->IsFalling();
+
 	if (bExhausted && (!bHasStamina || Stamina>=MaxStamina*ResumeFraction)) bExhausted=false;
-	bSprinting=bSprintHeld && !bExhausted && CanSprintNow() && (!bHasStamina || Stamina>0);
+	// In the air a sprint can only continue (bSpeedApplied = it was running at take-off), never start,
+	// and it keeps costing stamina. A jump used to end the sprint but keep its speed for free.
+	const bool bCanSprint=bAirborne ? bSpeedApplied : CanSprintNow();
+	bSprinting=bSprintHeld && !bExhausted && bCanSprint && (!bHasStamina || Stamina>0);
 	if (bHasStamina)
 	{
 		if (bSprinting)
@@ -154,6 +175,7 @@ void UTOLSprintComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 		WriteStat(StatsObject,StaminaName,Stamina);
 	}
 	ApplySpeed(bSprinting);
+	if (bAirborne && !bSprinting) LimitUnpaidAirSpeed(*Move,DeltaTime);
 	UpdateHud(DeltaTime);
 }
 

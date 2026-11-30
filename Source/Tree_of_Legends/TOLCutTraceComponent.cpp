@@ -1,4 +1,6 @@
 #include "TOLCutTraceComponent.h"
+#include "Net/UnrealNetwork.h"
+#include "TOLHand.h"
 #include "Algo/Reverse.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "TOLCutFragment.h"
@@ -6,6 +8,7 @@
 #include "TOLCutValuation.h"
 #include "TOLTreeActivationSubsystem.h"
 #include "TOLTreeLeafSubsystem.h"
+#include "TOLWorldSave.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/StaticMesh.h"
 #include "Components/StaticMeshComponent.h"
@@ -549,6 +552,52 @@ namespace
 		return false;
 	}
 
+	/** An object column (hard or soft reference) of a row, e.g. DT_Axe "Mesh" / "Material". */
+	UObject* ReadRowObject(const FDataTableRowHandle& Handle, const FString& Name)
+	{
+		if (!Handle.DataTable || Handle.RowName.IsNone()) return nullptr;
+		const uint8* const* Row=Handle.DataTable->GetRowMap().Find(Handle.RowName);
+		if (!Row) return nullptr;
+		for (TFieldIterator<FProperty> It(Handle.DataTable->GetRowStruct()); It; ++It)
+		{
+			if (It->GetAuthoredName().ToLower().Replace(TEXT(" "),TEXT(""))!=Name) continue;
+			const void* Value=It->ContainerPtrToValuePtr<void>(*Row);
+			if (const FSoftObjectProperty* Soft=CastField<FSoftObjectProperty>(*It)) return Soft->GetPropertyValue(Value).LoadSynchronous();
+			if (const FObjectPropertyBase* Object=CastField<FObjectPropertyBase>(*It)) return Object->GetObjectPropertyValue(Value);
+			return nullptr;
+		}
+		return nullptr;
+	}
+
+	// BPC_PlayerStats is a Blueprint component; its variables are read and written by name.
+	const FName MoneyStatName(TEXT("Money Current"));
+
+	UActorComponent* FindPlayerStats(const AActor* Owner)
+	{
+		if (!Owner) return nullptr;
+		for (UActorComponent* Component : Owner->GetComponents())
+			if (Component && CastField<FNumericProperty>(Component->GetClass()->FindPropertyByName(MoneyStatName))) return Component;
+		return nullptr;
+	}
+
+	bool ReadStatValue(const UObject* Object, FName Name, double& Out)
+	{
+		const FNumericProperty* Property=Object ? CastField<FNumericProperty>(Object->GetClass()->FindPropertyByName(Name)) : nullptr;
+		if (!Property) return false;
+		const void* Value=Property->ContainerPtrToValuePtr<void>(Object);
+		Out=Property->IsFloatingPoint() ? Property->GetFloatingPointPropertyValue(Value) : double(Property->GetSignedIntPropertyValue(Value));
+		return FMath::IsFinite(Out);
+	}
+
+	void WriteStatValue(UObject* Object, FName Name, double Value)
+	{
+		const FNumericProperty* Property=Object ? CastField<FNumericProperty>(Object->GetClass()->FindPropertyByName(Name)) : nullptr;
+		if (!Property) return;
+		void* Target=Property->ContainerPtrToValuePtr<void>(Object);
+		if (Property->IsFloatingPoint()) Property->SetFloatingPointPropertyValue(Target,Value);
+		else Property->SetIntPropertyValue(Target,int64(FMath::RoundToInt64(Value)));
+	}
+
 	// A non-zero profile price wins; otherwise the optional DT_Tree column "Price Per M3"
 	// (coins per cubic metre, Float or Integer) prices the tree. Returns 0 when neither is set.
 	int64 ResolveUnitPriceMinor(const FTOLDormantTreeProfile& Profile)
@@ -802,9 +851,19 @@ namespace
 
 }
 
+// Same steps as a fresh cut, for pieces rebuilt from a save game (TOLWorldSave.cpp).
+void TOLCutRestore::RebuildCollision(UProceduralMeshComponent* Mesh) { if (Mesh) RebuildConvexCollision(Mesh); }
+void TOLCutRestore::ApplyMass(UProceduralMeshComponent* Mesh, const UTOLCutMeshData* Data) { ApplyPhysicalMass(Mesh,Data); }
+void TOLCutRestore::RefreshMarks(UProceduralMeshComponent* Mesh, UTOLCutMeshData* Data, UMaterialInterface* Material)
+{
+	if (Mesh && Data) RefreshCutMarks(Mesh,Data,Material);
+}
+
 UTOLCutTraceComponent::UTOLCutTraceComponent()
 {
 	PrimaryComponentTick.bCanEverTick = false;
+	// Multiplayer: chops, axe toggles and purchases go to the server through this component's RPCs.
+	SetIsReplicatedByDefault(true);
 	static ConstructorHelpers::FObjectFinder<UMaterialInterface> Mark(TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
 	// Tables stay empty here: they come from the owner (B_Character) or UTOLCutSettings at BeginPlay,
 	// so moving Content no longer breaks the CDO. Trees come from DT_Tree rows; no hard-coded meshes.
@@ -1040,6 +1099,8 @@ void UTOLCutTraceComponent::BeginPlay()
 {
 	Super::BeginPlay();
 	ResolveDefaultTables();
+	if (GetOwnerRole()==ROLE_Authority)
+		if (const UStaticMeshComponent* Axe=TOLFindAxeComponent(GetOwner())) bNetAxeInHand=Axe->IsVisible();
 	UWorld* World=GetWorld();
 	if (!World || !World->IsGameWorld() || (DormantTreeProfiles.IsEmpty() && !GetTreeTable())) return;
 	UTOLTreeActivationSubsystem* Registry=World->GetSubsystem<UTOLTreeActivationSubsystem>();
@@ -1089,7 +1150,56 @@ bool UTOLCutTraceComponent::TraceCutFromPlayerView(FTOLCutTraceResult& OutResult
 	FVector TraceStart;
 	FRotator ViewRotation;
 	PlayerController->GetPlayerViewPoint(TraceStart, ViewRotation);
-	const FVector TraceEnd = TraceStart + ViewRotation.Vector() * FMath::Max(TraceDistance, 1.0f);
+	const FVector Direction = ViewRotation.Vector();
+	const FVector TraceEnd = TraceStart + Direction * FMath::Max(TraceDistance, 1.0f);
+
+	if (GetOwnerRole() != ROLE_Authority)
+	{
+		// Multiplayer client: the server traces the same view, cuts, and replicates the result. Here only the
+		// targeting answer Blueprint asks for.
+		ServerChop(TraceStart, Direction);
+		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TOLCutTrace), true);
+		QueryParams.AddIgnoredActor(GetOwner());
+		QueryParams.bReturnFaceIndex = true;
+		FHitResult Hit;
+		if (World->LineTraceSingleByChannel(Hit, TraceStart, TraceEnd, TraceChannel.GetValue(), QueryParams))
+		{
+			ComputeCutPlaneFromHit(Hit, OutResult);
+			OutResult.Hit = Hit;
+		}
+		OnCutTraceCompleted.Broadcast(OutResult);
+		return OutResult.bValidTreeHit;
+	}
+	return TraceAndChop(TraceStart, TraceEnd, OutResult);
+}
+
+void UTOLCutTraceComponent::ServerChop_Implementation(FVector_NetQuantize100 TraceStart, FVector_NetQuantizeNormal Direction)
+{
+	const APawn* Pawn = Cast<APawn>(GetOwner());
+	UWorld* World = GetWorld();
+	if (!Pawn || !World || Direction.IsNearlyZero() || TraceStart.ContainsNaN()) return;
+	// More than ~12 hits a second is input spam, not chopping.
+	const double Now = World->GetTimeSeconds();
+	if (LastServerChopTime >= 0.0 && Now - LastServerChopTime < 0.08) return;
+	LastServerChopTime = Now;
+	// The view has to be the player's camera, near the pawn.
+	if (FVector::DistSquared(FVector(TraceStart), Pawn->GetActorLocation()) > FMath::Square(300.0)) return;
+	if (!TOLIsAxeInHand(Pawn)) return; // B_Character only chops with the axe in hand; same rule here
+	FTOLCutTraceResult Result;
+	TraceAndChop(TraceStart, TraceStart + FVector(Direction).GetSafeNormal() * FMath::Max(TraceDistance, 1.0f), Result);
+}
+
+bool UTOLCutTraceComponent::TraceAndChop(const FVector& TraceStart, const FVector& TraceEnd, FTOLCutTraceResult& OutResult)
+{
+	OutResult = FTOLCutTraceResult();
+	LastCutFragment = nullptr;
+	LastChopResult = FTOLChopResult();
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		OnCutTraceCompleted.Broadcast(OutResult);
+		return false;
+	}
 
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TOLCutTrace), true);
 	QueryParams.AddIgnoredActor(GetOwner());
@@ -1168,11 +1278,83 @@ bool UTOLCutTraceComponent::ComputeCutPlaneFromHit(const FHitResult& Hit, FTOLCu
 
 bool UTOLCutTraceComponent::EquipAxe(FDataTableRowHandle Row, double RemainingDurability)
 {
+	// Multiplayer: the server owns the axe (clients go through BuyAxe); a local change would only desync.
+	if (GetOwnerRole()!=ROLE_Authority) return false;
 	double Power=0.0, Tier=0.0;
 	if (!FMath::IsFinite(RemainingDurability) || RemainingDurability<0.0 ||
 		!ReadRowNumber(Row,TEXT("chopdamage"),Power) || !ReadRowNumber(Row,TEXT("requirelevel"),Tier) || Power<=0.0) return false;
 	AxeData=Row; ToolDurability=RemainingDurability;
+	ApplyAxeVisual();
 	return true;
+}
+
+void UTOLCutTraceComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(UTOLCutTraceComponent, AxeData);
+	DOREPLIFETIME_CONDITION(UTOLCutTraceComponent, ToolDurability, COND_OwnerOnly);
+	DOREPLIFETIME(UTOLCutTraceComponent, bNetAxeInHand);
+}
+
+void UTOLCutTraceComponent::ApplyAxeVisual()
+{
+	UStaticMeshComponent* Axe=TOLFindAxeComponent(GetOwner());
+	if (!Axe || !AxeData.DataTable || AxeData.RowName.IsNone()) return;
+	// Same as the shop and the save game did: only columns that are set replace the mesh / material.
+	if (UStaticMesh* Mesh=Cast<UStaticMesh>(ReadRowObject(AxeData,TEXT("mesh")))) Axe->SetStaticMesh(Mesh);
+	if (UMaterialInterface* Material=Cast<UMaterialInterface>(ReadRowObject(AxeData,TEXT("material")))) Axe->SetMaterial(0,Material);
+}
+
+void UTOLCutTraceComponent::OnRep_AxeData()
+{
+	ApplyAxeVisual();
+}
+
+void UTOLCutTraceComponent::SetAxeInHand(bool bInHand)
+{
+	if (UStaticMeshComponent* Axe=TOLFindAxeComponent(GetOwner())) Axe->SetVisibility(bInHand);
+	if (GetOwnerRole()==ROLE_Authority) bNetAxeInHand=bInHand;
+	else ServerSetAxeInHand(bInHand);
+}
+
+void UTOLCutTraceComponent::ServerSetAxeInHand_Implementation(bool bInHand)
+{
+	SetAxeInHand(bInHand);
+}
+
+void UTOLCutTraceComponent::OnRep_AxeInHand()
+{
+	// The owning player already shows its own (newer) choice; this is for everyone else.
+	const APawn* Pawn=Cast<APawn>(GetOwner());
+	if (Pawn && Pawn->IsLocallyControlled()) return;
+	if (UStaticMeshComponent* Axe=TOLFindAxeComponent(GetOwner())) Axe->SetVisibility(bNetAxeInHand);
+}
+
+void UTOLCutTraceComponent::BuyAxe(FDataTableRowHandle Row)
+{
+	if (GetOwnerRole()==ROLE_Authority) ServerBuyAxe_Implementation(Row);
+	else ServerBuyAxe(Row);
+}
+
+void UTOLCutTraceComponent::ServerBuyAxe_Implementation(FDataTableRowHandle Row)
+{
+	if (!Row.DataTable || Row.RowName.IsNone() || !Row.DataTable->FindRowUnchecked(Row.RowName)) return;
+	// Only axes of the equipped axe's table, and not the one already in hand (the shop shows it as EQUIPPED).
+	if (AxeData.DataTable && Row.DataTable!=AxeData.DataTable) return;
+	if (Row.DataTable==AxeData.DataTable && Row.RowName==AxeData.RowName) return;
+	double Cost=0.0;
+	ReadRowNumber(Row,TEXT("cost"),Cost);
+	Cost=FMath::Max(0.0,Cost);
+	UActorComponent* Stats=FindPlayerStats(GetOwner());
+	double Money=0.0;
+	if (Cost>0.0 && (!Stats || !ReadStatValue(Stats,MoneyStatName,Money) || Money+0.0001<Cost))
+	{
+		UE_LOG(LogTemp, Display, TEXT("Shop: %s can't afford %s (%.2f / %.2f)."),*GetNameSafe(GetOwner()),*Row.RowName.ToString(),Money,Cost);
+		return;
+	}
+	if (!EquipAxe(Row,NewAxeDurability)) return;
+	if (Cost>0.0) WriteStatValue(Stats,MoneyStatName,Money-Cost);
+	UE_LOG(LogTemp, Display, TEXT("Shop: %s bought %s for %.2f."),*GetNameSafe(GetOwner()),*Row.RowName.ToString(),Cost);
 }
 
 bool UTOLCutTraceComponent::SetDormantTreeUnitPrice(UStaticMesh* Model,int64 PricePerM3Minor)
@@ -1314,6 +1496,9 @@ bool UTOLCutTraceComponent::TryActivateTree(const FHitResult& Hit, FTOLCutTraceR
 		Source->SetHiddenInGame(true,true);
 		Source->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	}
+	// Remembered for save games, and so the tree stays removed when its World Partition cell streams back in.
+	if (UTOLWorldStateSubsystem* WorldState=UTOLWorldStateSubsystem::Get(this))
+		WorldState->RecordActivation(World,Source,Transform,Candidate);
 	Candidate->SetActorHiddenInGame(false);
 	Candidate->SetActorEnableCollision(true);
 	// While actor collision was disabled, SetCollisionEnabled(NoCollision) could early-out
@@ -1321,6 +1506,8 @@ bool UTOLCutTraceComponent::TryActivateTree(const FHitResult& Hit, FTOLCutTraceR
 	CandidateSource->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	if (Data->CutMarks) Data->CutMarks->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	Mesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	// Multiplayer: clients build this tree from a snapshot (a fresh tree has no geometry change of its own).
+	Data->PublishNetGeometry();
 	LastActivatedTree=Candidate;
 	LastChopResult=OutChop;
 	if (OutChop.bTreeCut && LastCutFragment) OnSegmentCutCompleted.Broadcast(OutTrace,LastCutFragment);
@@ -1429,6 +1616,7 @@ bool UTOLCutTraceComponent::ApplyChop(const FTOLCutTraceResult& Cut, FTOLChopRes
 		UTOLCutMeshData* Other=Fragment->FindComponentByClass<UTOLCutMeshData>();
 		Other->ActiveCuts.RemoveAll([&](const FTOLActiveCut& Item){return Item.Id==Active.Id;});
 		RefreshCutMarks(Mesh,Data,CutMarkMaterial); RefreshCutMarks(Fragment->CutMesh,Other,CutMarkMaterial);
+		Data->PublishNetCuts(); Other->PublishNetCuts();
 		LastCutFragment=Fragment; OutResult.bTreeCut=true;
 		FTOLCutTraceResult Completed=Current;
 		Completed.WorldPlanePoint=OutResult.WorldPlanePoint; Completed.LocalPlanePoint=Active.LocalPlanePoint;
@@ -1438,6 +1626,7 @@ bool UTOLCutTraceComponent::ApplyChop(const FTOLCutTraceResult& Cut, FTOLChopRes
 	{
 		Data->ActiveCuts[CutIndex]=Active;
 		RefreshCutMarks(Mesh,Data,CutMarkMaterial);
+		Data->PublishNetCuts();
 	}
 	Data->MarkChopped();
 	ToolDurability=FMath::Max(0.0,ToolDurability-Wear); OutResult.DurabilityLoss=Wear;
@@ -1522,11 +1711,14 @@ bool UTOLCutTraceComponent::SliceAtPlane(const FTOLCutTraceResult& Current, cons
 		return false;
 	}
 	ATOLCutFragment* Fragment=World->SpawnActor<ATOLCutFragment>(ATOLCutFragment::StaticClass(),SourceMesh->GetComponentTransform());
-	if (!Fragment)
+	if (!Fragment || !Fragment->CutData)
 	{
+		if (Fragment) Fragment->Destroy();
 		OtherHalf->DestroyComponent(); Preview->DestroyComponent(); return false;
 	}
-	UTOLCutMeshData* FragmentData=NewObject<UTOLCutMeshData>(Fragment);
+	UTOLCutMeshData* FragmentData=Fragment->CutData;
+	// Whoever cut it off gets the money when it is sold (until someone else carries it).
+	FragmentData->SetLastHolder(Cast<APawn>(GetOwner()));
 	FragmentData->Segments=SourceData->Segments;
 	FragmentData->TreeData=SourceData->TreeData;
 	FragmentData->ResistanceMultiplier=SourceData->ResistanceMultiplier;
@@ -1563,7 +1755,6 @@ bool UTOLCutTraceComponent::SliceAtPlane(const FTOLCutTraceResult& Current, cons
 			DistanceToGeometry(KeptGeometry,Active.LocalPlanePoint)) FragmentData->ActiveCuts.Add(Active);
 		else KeptCuts.Add(Active);
 	}
-	Fragment->AddInstanceComponent(FragmentData); FragmentData->RegisterComponent();
 	for (int32 S=0; S<OtherHalf->GetNumSections(); ++S)
 	{
 		FProcMeshSection Section=*OtherHalf->GetProcMeshSection(S);
@@ -1619,10 +1810,13 @@ bool UTOLCutTraceComponent::SliceAtPlane(const FTOLCutTraceResult& Current, cons
 	SourceData->ActiveCuts=MoveTemp(KeptCuts);
 	RefreshCutMarks(SourceMesh,SourceData,CutMarkMaterial);
 	RefreshCutMarks(Fragment->CutMesh,FragmentData,CutMarkMaterial);
+	// Multiplayer: both pieces changed shape; clients get new snapshots.
+	SourceData->PublishNetGeometry();
+	FragmentData->PublishNetGeometry();
 	OutFragment = Fragment;
 	UE_LOG(LogTemp, Display, TEXT("Cutting: split %s into %s; %d preserved segment axes; physics=%s; mass=%.1f kg"),
 		*GetNameSafe(SourceMesh->GetOwner()),*Fragment->GetName(),SourceData->Segments.Num(),
-		Fragment->CutMesh->IsSimulatingPhysics() ? TEXT("on") : TEXT("off"),Fragment->CutMesh->GetMass());
+		Fragment->CutMesh->IsSimulatingPhysics() ? TEXT("on") : TEXT("off"),Fragment->CutMesh->GetBodyInstance() ? Fragment->CutMesh->GetBodyInstance()->GetBodyMass() : 0.f);
 	return true;
 }
 
