@@ -1,6 +1,14 @@
 #include "TOLSessionSubsystem.h"
 
 #include "Engine/Engine.h"
+#include "Brushes/SlateRoundedBoxBrush.h"
+#include "Engine/GameViewportClient.h"
+#include "Net/DataChannel.h"
+#include "Styling/CoreStyle.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
 #include "HAL/IConsoleManager.h"
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
@@ -22,6 +30,7 @@
 #include "OnlineSubsystemUtils.h"
 #include "TimerManager.h"
 #include "UObject/UObjectGlobals.h"
+#include "TOLChat.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogTOLSession, Log, All);
 
@@ -41,6 +50,10 @@ namespace
 	const TCHAR* PasswordOption = TEXT("TOLPw=");
 	// Sent from the host to a client with a wrong password (NMT_Failure); the client maps it to a message.
 	const TCHAR* WrongPasswordError = TEXT("TOL_WRONG_PASSWORD");
+	// Sent from the host to a player it kicks, right before the kick, so the client can say why it is back in the menu.
+	const TCHAR* KickedError = TEXT("TOL_KICKED");
+	// Seconds without a packet from the host before the client shows the "waiting for the host" banner.
+	constexpr double LostBannerDelay = 3.0;
 	constexpr int32 MaxPlayersLimit = 8;
 	constexpr int32 MaxNameLength = 32;
 
@@ -137,10 +150,14 @@ void UTOLSessionSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	if (IOnlineSessionPtr Ses = Sessions())
 		InviteHandle = Ses->AddOnSessionUserInviteAcceptedDelegate_Handle(
 			FOnSessionUserInviteAcceptedDelegate::CreateUObject(this, &UTOLSessionSubsystem::OnInviteAccepted));
+	ConnectionTicker = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateUObject(this, &UTOLSessionSubsystem::TickConnection), 0.25f);
 }
 
 void UTOLSessionSubsystem::Deinitialize()
 {
+	FTSTicker::GetCoreTicker().RemoveTicker(ConnectionTicker);
+	HideLostBanner();
 	FGameModeEvents::GameModePreLoginEvent.Remove(PreLoginHandle);
 	FCoreUObjectDelegates::PostLoadMapWithWorld.Remove(PostLoadHandle);
 	if (GEngine)
@@ -185,11 +202,13 @@ void UTOLSessionSubsystem::SetStatus(const FText& Text, bool bError)
 	UE_LOG(LogTOLSession, Log, TEXT("%s%s"), bError ? TEXT("ERROR: ") : TEXT(""), *Text.ToString());
 }
 
-bool UTOLSessionSubsystem::TakeUnseenError(FText& OutError)
+bool UTOLSessionSubsystem::TakeUnseenError(FText& OutError, FText* OutTitle)
 {
 	if (!bUnseenError) return false;
 	bUnseenError = false;
 	OutError = Status;
+	if (OutTitle) *OutTitle = UnseenTitle;
+	UnseenTitle = FText::GetEmpty();
 	return true;
 }
 
@@ -544,7 +563,7 @@ bool UTOLSessionSubsystem::ShowInviteOverlay()
 
 void UTOLSessionSubsystem::OnInviteAccepted(const bool bOk, const int32 ControllerId, FUniqueNetIdPtr UserId, const FOnlineSessionSearchResult& Result)
 {
-	if (!bOk || !Result.IsValid()) { SetStatus(INVTEXT("Could not accept the invite."), true); bUnseenError = true; return; }
+	if (!bOk || !Result.IsValid()) { SetStatus(INVTEXT("Could not accept the invite."), true); UnseenTitle = FText::GetEmpty(); bUnseenError = true; return; }
 	SetStatus(INVTEXT("Joining your friend's game..."));
 	// Try without a password first: the host lets in players it invited. A wrong-password reply brings the prompt.
 	TSharedPtr<FOnlineSessionSearchResult> Copy = MakeShared<FOnlineSessionSearchResult>(Result);
@@ -688,6 +707,14 @@ bool UTOLSessionSubsystem::KickPlayer(const FTOLPlayerEntry& Player)
 	APlayerController* Controller = PS ? Cast<APlayerController>(PS->GetOwningController()) : nullptr;
 	if (!IsHosting() || !GameMode || !GameMode->GameSession || !Controller || Controller->IsLocalController()) return false;
 	if (PS->GetUniqueId().IsValid()) InvitedIds.Remove(PS->GetUniqueId()->ToString());
+	if (UTOLChatSubsystem* Chat = UTOLChatSubsystem::Get(this)) Chat->NotifyKicked(PS);
+	// Tell the client why before its controller goes away (like the engine's "Host closed the connection").
+	if (UNetConnection* Connection = Cast<UNetConnection>(Controller->Player))
+	{
+		FString Reason = KickedError;
+		FNetControlMessage<NMT_Failure>::Send(Connection, Reason);
+		Connection->FlushNet(true);
+	}
 	const bool bKicked = GameMode->GameSession->KickPlayer(Controller, INVTEXT("Removed by the host."));
 	SetStatus(bKicked ? FText::Format(INVTEXT("{0} was removed from the game."), FText::FromString(Player.Name))
 		: FText::Format(INVTEXT("Could not remove {0}."), FText::FromString(Player.Name)), !bKicked);
@@ -794,7 +821,7 @@ void UTOLSessionSubsystem::OnPostLoadMap(UWorld* World)
 void UTOLSessionSubsystem::OnTravelFailure(UWorld* World, ETravelFailure::Type Type, const FString& Error)
 {
 	if (World && World->GetGameInstance() != GetGameInstance()) return;
-	HandleConnectionError(Error);
+	HandleConnectionError(Error, true);
 }
 
 void UTOLSessionSubsystem::OnNetworkFailure(UWorld* World, UNetDriver* Driver, ENetworkFailure::Type Type, const FString& Error)
@@ -806,26 +833,120 @@ void UTOLSessionSubsystem::OnNetworkFailure(UWorld* World, UNetDriver* Driver, E
 	if (!Owner || Owner != GetGameInstance()) return;
 	const bool bClientSide = !World || World->GetNetMode() == NM_Client;
 	if (!bClientSide && !bJoining) return; // the host's per-client errors are not ours to show
-	HandleConnectionError(Error);
+	// The host's message (left / kicked) arrives first; the closed socket then also reports "connection lost".
+	if (Driver && ReportedDriver.Get() == Driver) return;
+	ReportedDriver = Driver;
+	HandleConnectionError(Error, Type != ENetworkFailure::FailureReceived);
 }
 
-void UTOLSessionSubsystem::HandleConnectionError(const FString& Error)
+void UTOLSessionSubsystem::HandleConnectionError(const FString& Error, bool bLostConnection)
 {
 	const bool bWasJoining = bJoining;
 	bJoining = false;
+	HideLostBanner();
+	UnseenTitle = FText::GetEmpty();
 	if (Error.Contains(WrongPasswordError))
 	{
 		SetStatus(PendingPassword.TrimStartAndEnd().IsEmpty() ? INVTEXT("This game needs a password.") : INVTEXT("Wrong password."), true);
 		if (LastJoinResult.IsValid()) PendingResult = LastJoinResult; // ask again in the menu
 	}
+	else if (Error.Contains(KickedError))
+	{
+		UnseenTitle = INVTEXT("Removed from the game");
+		SetStatus(INVTEXT("The host removed you from the game."), true);
+	}
 	else if (Error.Contains(TEXT("full"), ESearchCase::IgnoreCase))
 		SetStatus(INVTEXT("That game is full."), true);
 	else if (bWasJoining)
 		SetStatus(INVTEXT("Could not connect to the game."), true);
+	else if (bLostConnection)
+	{
+		// No goodbye from the host: it crashed, was killed or lost its internet (or ours dropped).
+		UnseenTitle = INVTEXT("Connection lost");
+		SetStatus(INVTEXT("Lost connection to the host. Their game may have closed unexpectedly, or the internet connection dropped."), true);
+	}
 	else
-		SetStatus(INVTEXT("Disconnected: the host left the game or removed you."), true);
-	UE_LOG(LogTOLSession, Log, TEXT("Connection error: %s"), *Error);
+	{
+		// The host's engine says goodbye when it leaves to the menu or quits the game.
+		UnseenTitle = INVTEXT("The host has left the game");
+		SetStatus(INVTEXT("The game was closed by the host."), true);
+	}
+	UE_LOG(LogTOLSession, Log, TEXT("Connection error (%s): %s"), bLostConnection ? TEXT("lost") : TEXT("message"), *Error);
 	bUnseenError = true;
 	PendingPassword.Empty();
 	DestroySessionThen(nullptr);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Client: the host stops answering
+
+bool UTOLSessionSubsystem::TickConnection(float DeltaTime)
+{
+	UWorld* World = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
+	const UNetDriver* Driver = World && World->GetNetMode() == NM_Client ? World->GetNetDriver() : nullptr;
+	const UNetConnection* Server = Driver ? Driver->ServerConnection.Get() : nullptr;
+	const double Silence = Server && Server->GetConnectionState() == USOCK_Open ? FPlatformTime::Seconds() - Server->LastReceiveRealtime : 0.0;
+	if (Silence >= LostBannerDelay)
+	{
+		// The engine gives up after ConnectionTimeout; then HandleConnectionError takes us back to the menu.
+		// PIE (and -NoTimeouts) never time out: no countdown then (-1).
+		bool bNoTimeouts = false;
+#if !UE_BUILD_SHIPPING
+		bNoTimeouts = Driver->bNoTimeouts;
+#endif
+		LostRemaining = bNoTimeouts ? -1.f : FMath::Max(0.f, Driver->ConnectionTimeout - static_cast<float>(Silence));
+		ShowLostBanner(World);
+	}
+	else HideLostBanner();
+	return true;
+}
+
+void UTOLSessionSubsystem::ShowLostBanner(UWorld* World)
+{
+	UGameViewportClient* Viewport = World ? World->GetGameViewport() : nullptr;
+	if (!Viewport) return;
+	if (LostBanner.IsValid() && LostBannerViewport.Get() == Viewport) return;
+	HideLostBanner();
+
+	static const FSlateRoundedBoxBrush Panel(FLinearColor(0.035f, 0.03f, 0.025f, 0.9f), 10.f, FLinearColor(1.f, 0.55f, 0.2f, 0.75f), 1.5f);
+	const FFontOutlineSettings Outline(1, FLinearColor(0.f, 0.f, 0.f, 0.6f));
+	TWeakObjectPtr<UTOLSessionSubsystem> WeakThis(this);
+	LostBanner = SNew(SBox)
+		.HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(FMargin(16.f, 96.f, 16.f, 0.f))
+		.Visibility(EVisibility::HitTestInvisible)
+		[
+			SNew(SBorder).BorderImage(&Panel).Padding(FMargin(26.f, 14.f))
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+				[
+					SNew(STextBlock).Text(INVTEXT("Connection to the host lost"))
+						.Font(FCoreStyle::GetDefaultFontStyle("Bold", 18, Outline)).ColorAndOpacity(FLinearColor(1.f, 0.62f, 0.25f))
+				]
+				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.f, 6.f, 0.f, 0.f)
+				[
+					SNew(STextBlock)
+						.Text_Lambda([WeakThis]
+						{
+							const float Remaining = WeakThis.IsValid() ? WeakThis->LostRemaining : 0.f;
+							if (Remaining < 0.f) return INVTEXT("Waiting for the host...");
+							const int32 Seconds = FMath::CeilToInt(Remaining);
+							return FText::Format(INVTEXT("Waiting for the host... back to the main menu in {0} s."), Seconds);
+						})
+						.Font(FCoreStyle::GetDefaultFontStyle("Regular", 14, Outline)).ColorAndOpacity(FLinearColor(0.95f, 0.92f, 0.86f))
+				]
+			]
+		];
+	Viewport->AddViewportWidgetContent(LostBanner.ToSharedRef(), 1000);
+	LostBannerViewport = Viewport;
+	UE_LOG(LogTOLSession, Log, TEXT("No packets from the host for %.0f s: waiting (timeout in %.0f s)."), LostBannerDelay, LostRemaining);
+}
+
+void UTOLSessionSubsystem::HideLostBanner()
+{
+	if (!LostBanner.IsValid()) return;
+	// A map change already cleared the viewport; removing again is harmless.
+	if (UGameViewportClient* Viewport = LostBannerViewport.Get()) Viewport->RemoveViewportWidgetContent(LostBanner.ToSharedRef());
+	LostBanner.Reset();
+	LostBannerViewport.Reset();
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Ticker.h"
 #include "Engine/EngineBaseTypes.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "Interfaces/OnlineSessionInterface.h"
@@ -10,6 +11,8 @@
 class AGameModeBase;
 class APlayerState;
 class UNetDriver;
+class UGameViewportClient;
+class SWidget;
 class FOnlineSessionSearch;
 class FOnlineSessionSearchResult;
 struct FUniqueNetIdRepl;
@@ -140,8 +143,10 @@ public:
 	// ---- Status line ----------------------------------------------------------------------------------------
 	FText GetStatus() const { return Status; }
 	bool IsStatusError() const { return bStatusError; }
-	/** An error that happened while no menu was open (e.g. wrong password -> back in the main menu). */
-	bool TakeUnseenError(FText& OutError);
+	/** An error that happened while no menu was open (e.g. wrong password -> back in the main menu).
+	 * OutTitle is set when the player was in a game and lost it (host left, kicked, connection lost):
+	 * the menu shows that as a dialog with OK. Join errors have no title and only use the status line. */
+	bool TakeUnseenError(FText& OutError, FText* OutTitle = nullptr);
 	bool HasUnseenError() const { return bUnseenError; }
 	void ClearStatus() { Status = FText::GetEmpty(); bStatusError = false; }
 
@@ -179,7 +184,19 @@ private:
 	void OnPostLoadMap(UWorld* World);
 	void OnTravelFailure(UWorld* World, ETravelFailure::Type Type, const FString& Error);
 	void OnNetworkFailure(UWorld* World, UNetDriver* Driver, ENetworkFailure::Type Type, const FString& Error);
-	void HandleConnectionError(const FString& Error);
+	/** bLostConnection: the connection died (timeout, closed socket) instead of the host telling us why. */
+	void HandleConnectionError(const FString& Error, bool bLostConnection);
+
+	// Client: "waiting for the host" banner while no packets arrive, until the connection times out.
+	bool TickConnection(float DeltaTime);
+	void ShowLostBanner(UWorld* World);
+	void HideLostBanner();
+	FTSTicker::FDelegateHandle ConnectionTicker;
+	TSharedPtr<SWidget> LostBanner;
+	TWeakObjectPtr<UGameViewportClient> LostBannerViewport;
+	float LostRemaining = 0.f;
+	/** The host's failure message is followed by "connection lost" once the socket closes: keep the first reason. */
+	TWeakObjectPtr<UNetDriver> ReportedDriver;
 
 	FTOLHostSettings PendingHost;
 	FString PendingMap;
@@ -207,6 +224,7 @@ private:
 	FDelegateHandle PreLoginHandle, PostLoadHandle, TravelFailureHandle, NetworkFailureHandle;
 
 	FText Status;
+	FText UnseenTitle;
 	bool bStatusError = false;
 	bool bUnseenError = false;
 };

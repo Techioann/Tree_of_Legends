@@ -38,7 +38,7 @@ if mode=='axe':
 elif mode in ('heavy','heavyaxe'):
     # Same cube, made heavier than the grab limit; with or without the axe the hint must say "Too heavy".
     a=cube();c=a.static_mesh_component
-    c.set_mass_override_in_kg('None',grab.max_grab_mass_kg+60.0,True)
+    c.set_mass_override_in_kg('None',grab.kg_per_player*grab.max_grabbers+60.0,True)
     axe.set_visibility(mode=='heavyaxe')
     r['mass']=c.get_mass()
     r['grabbed']=grab.try_grab_from_player_view()

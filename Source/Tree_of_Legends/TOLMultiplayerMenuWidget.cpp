@@ -205,6 +205,8 @@ private:
 	bool bDialogOpen = false;
 	bool bPasswordDialog = false;
 	bool bClosed = false;
+	FText UnseenError;
+	FText UnseenTitle;
 	FString LastPlayers;
 
 	// HOST GAME form
@@ -237,8 +239,7 @@ void STOLMultiplayerMenu::Construct(const FArguments& InArgs)
 		HostPassword = Last.Password;
 		HostMax = Last.MaxPlayers;
 		HostVisibility = Last.Visibility;
-		FText Unseen;
-		if (S->TakeUnseenError(Unseen)) bSearchedServers = true; // keep the error on screen: no automatic search over it
+		if (S->TakeUnseenError(UnseenError, &UnseenTitle)) bSearchedServers = true; // keep the error on screen: no automatic search over it
 		else if (!S->IsJoining()) S->ClearStatus();
 		S->OnServersChanged.AddSP(this, &STOLMultiplayerMenu::OnListChanged);
 		S->OnFriendsChanged.AddSP(this, &STOLMultiplayerMenu::OnListChanged);
@@ -343,6 +344,8 @@ void STOLMultiplayerMenu::Construct(const FArguments& InArgs)
 		]
 	];
 	SetTab(Tab);
+	// Back from a game we lost (host left, kicked, connection lost): say what happened, with OK.
+	if (!UnseenTitle.IsEmpty()) ShowDialog(UnseenTitle, UnseenError, {{INVTEXT("OK"), nullptr, true}});
 	RegisterActiveTimer(0.25f, FWidgetActiveTimerDelegate::CreateSP(this, &STOLMultiplayerMenu::Poll));
 }
 

@@ -16,6 +16,12 @@ public class Tree_of_Legends : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[] { "ProceduralMeshComponent", "EnhancedInput", "AssetRegistry", "PhysicsCore", "UMG", "Slate", "SlateCore", "MoviePlayer", "RenderCore", "RHI", "OnlineSubsystem", "OnlineSubsystemUtils", "NetCore" });
 		DynamicallyLoadedModuleNames.Add("OnlineSubsystemSteam");
 
+		// Editor-only console commands (TOL.AddTreeDensityColumn edits the DT_Tree Blueprint row struct).
+		if (Target.bBuildEditor)
+		{
+			PrivateDependencyModuleNames.AddRange(new string[] { "UnrealEd", "BlueprintGraph" });
+		}
+
 		// Uncomment if you are using Slate UI
 		// PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });
 		

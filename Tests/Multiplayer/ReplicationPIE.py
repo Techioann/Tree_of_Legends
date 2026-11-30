@@ -205,7 +205,7 @@ elif mode == 'grab' and cw and sw:
                 if g.get_world() == w:
                     # NEVER notify: PostEditChange in PIE reruns the construction script, which recreates the
                     # Blueprint's replicated components on the server and deletes them on the client.
-                    g.set_editor_property('max_grab_mass_kg', 100000.0, unreal.PropertyAccessChangeNotifyMode.NEVER)
+                    g.set_editor_property('kg_per_player', 100000.0, unreal.PropertyAccessChangeNotifyMode.NEVER)
             except Exception:
                 pass
     pawn = unreal.GameplayStatics.get_player_character(cw, 0)
@@ -271,7 +271,7 @@ elif mode == 'carry' and cw and sw:
     for g in unreal.ObjectIterator(unreal.TOLGrabComponent):
         try:
             if g.get_world() in (cw, sw):
-                g.set_editor_property('max_grab_mass_kg', 100000.0, unreal.PropertyAccessChangeNotifyMode.NEVER)
+                g.set_editor_property('kg_per_player', 100000.0, unreal.PropertyAccessChangeNotifyMode.NEVER)
         except Exception:
             pass
     pawn = unreal.GameplayStatics.get_player_character(cw_, 0)

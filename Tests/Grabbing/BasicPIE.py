@@ -60,8 +60,8 @@ def tick(dt):
         elif step==1 and elapsed>.2:
             assert not grab.try_grab_from_player_view();ok('miss rejected')
             body=spawn(simulate=False);assert not grab.try_grab_from_player_view();ok('non-simulating mesh rejected without activation')
-            clear();body=spawn(mass=grab.max_grab_mass_kg+1)
-            assert not grab.try_grab_from_player_view();ok('mass limit rejects heavy body, physics unchanged')
+            clear();body=spawn(mass=grab.kg_per_player*grab.max_grabbers+1)
+            assert not grab.try_grab_from_player_view();ok('heavier than all players together (must be cut) rejects, physics unchanged')
             clear();body=spawn(distance=grab.max_grab_distance+100)
             assert not grab.try_grab_from_player_view();ok('out-of-range target rejected')
             clear();body=spawn();wall=spawn(distance=120,simulate=False)

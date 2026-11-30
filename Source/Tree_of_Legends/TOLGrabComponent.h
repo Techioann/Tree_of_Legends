@@ -25,6 +25,12 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FTOLGrabChanged, UPrimitiveComponen
  * Multiplayer: logs are simulated by the server, so the server holds them with its physics handle. A client keeps
  * the input, camera limits, hold distance and rotation local and sends the resulting hold target to the server
  * every frame; the server confirms the grab through HeldComponent (replicated to the owner).
+ *
+ * Shared carry (Krok 7B): one player lifts KgPerPlayer (50 kg); heavier objects need ceil(mass / KgPerPlayer)
+ * players, up to MaxGrabbers (4 -> 200 kg; heavier must be cut). Every holder has its own handle on the body. The
+ * server counts the holders (RefreshShareGroup): too few -> nobody's handle is attached, the object stays on the
+ * ground and the holders see "Too heavy - need X players (Y/X)"; enough -> all handles lift it together; one lets
+ * go and the rest are too few -> it drops. Each holder's walk/turn limits use its share of the mass.
  */
 UCLASS(ClassGroup=(Gameplay), meta=(BlueprintSpawnableComponent))
 class TREE_OF_LEGENDS_API UTOLGrabComponent : public UActorComponent
@@ -73,8 +79,12 @@ public:
 	float MinHoldDistance = 120.f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="1"))
 	float MaxHoldDistance = 350.f;
+	/** Mass one player can lift. Heavier objects need ceil(mass / KgPerPlayer) players holding them together. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="0.01"))
-	float MaxGrabMassKg = 250.f;
+	float KgPerPlayer = 50.f;
+	/** Most players that can hold one object. Heavier than KgPerPlayer * MaxGrabbers = must be cut first. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="1", ClampMax="8"))
+	int32 MaxGrabbers = 4;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="1"))
 	float BreakDistance = 250.f;
 	/** Chaos handle drives are acceleration based. Scale their response by mass without overriding body mass. */
@@ -115,6 +125,20 @@ public:
 	TObjectPtr<UPrimitiveComponent> HeldComponent;
 	UPROPERTY(Transient, BlueprintReadOnly, Replicated, Category="Grab")
 	float HeldMassKg = 0.f;
+	/** Shared carry (server decides, replicated to the owner): players holding HeldComponent, players it needs, and
+	 * whether it is lifted. Not lifted = too heavy for the players holding it; the object stays on the ground. */
+	UPROPERTY(Transient, BlueprintReadOnly, ReplicatedUsing=OnRep_Share, Category="Grab")
+	int32 ShareCount = 0;
+	UPROPERTY(Transient, BlueprintReadOnly, ReplicatedUsing=OnRep_Share, Category="Grab")
+	int32 ShareRequired = 0;
+	UPROPERTY(Transient, BlueprintReadOnly, ReplicatedUsing=OnRep_Share, Category="Grab")
+	bool bLifted = false;
+	/** Total mass this player's share of the load feels like (HeldMassKg / players holding it). */
+	UFUNCTION(BlueprintPure, Category="Grab")
+	float GetCarryMassKg() const { return HeldMassKg / FMath::Max(1, ShareCount); }
+	/** Players needed for a body of this mass (0 = too heavy even for MaxGrabbers: must be cut). */
+	UFUNCTION(BlueprintPure, Category="Grab")
+	int32 PlayersNeeded(float MassKg) const;
 	UPROPERTY(Transient, BlueprintReadOnly, Category="Grab")
 	float HoldDistance = 0.f;
 	/** Distance the wheel asks for; HoldDistance moves toward it at a constant speed. */
@@ -176,12 +200,33 @@ private:
 	// --- multiplayer ---
 	UFUNCTION()
 	void OnRep_HeldComponent();
+	UFUNCTION()
+	void OnRep_Share();
 	bool IsLocalOwner() const;
-	/** Validates a grab and attaches the handle (server / standalone). View = the grabbing player's camera. */
-	bool GrabWithHandle(const FHitResult& Hit, const FVector& View, const FVector& ViewDirection);
-	/** Takes Component into the physics handle with mass scaled drive settings (old settings kept for DetachHandle). */
-	bool AttachHandle(UPrimitiveComponent* Component, FName Bone, const FVector& Point);
+	/** Server / standalone: joins the players holding the hit body (the handle attaches once enough players hold it). */
+	bool JoinGrab(const FHitResult& Hit, const FVector& View, const FVector& ViewDirection);
+	/** Server: recounts the players holding Body; lifts it (every holder's handle) when they are enough, else drops it. */
+	static void RefreshShareGroup(UPrimitiveComponent* Body);
+	/** Server: this holder's part of RefreshShareGroup. */
+	void SetShareState(int32 Count, int32 Required, bool bLift, float Mass);
+	/** Takes Component into the physics handle with drive settings scaled by mass and shared by Share handles. Without
+	 * rotation, the body turns only by where its holders pull (shared carry). Old settings are kept for DetachHandle. */
+	bool AttachHandle(UPrimitiveComponent* Component, FName Bone, const FVector& Point, float Mass, int32 Share, bool bRotation);
 	void DetachHandle();
+	/** Owner's machine: walk/jump limits, hold point, prediction and collision for the current share state. */
+	void ApplyLocalShare();
+	/** Hold distance/direction/rotation from where the held body is now (start of a lift). */
+	void ResetHoldFromBody(const UPrimitiveComponent* Body);
+	void ShowShareHint();
+	/** Average velocity of the players holding the body (the carrier's own velocity when alone). */
+	FVector GroupVelocity() const;
+	bool bAppliedLift = false;
+	int32 AppliedShare = 0;
+	/** Client: own copy of the log is driven by the local handle (solo carry only). */
+	bool bLocalPredicting = false;
+	/** Client: own copy ignores pawns (PreviousPawnResponse holds the old response). */
+	bool bLocalPawnIgnored = false;
+	double LastHintTime = 0.0;
 	/** Carry effects on the player's own machine: walk/jump limits, carry input context, local tick. */
 	void BeginLocalCarry(UPrimitiveComponent* Component, const FVector& GrabPoint);
 	void EndLocalCarry();
