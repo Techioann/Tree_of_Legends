@@ -7,7 +7,9 @@
 #include "Net/UnrealNetwork.h"
 
 #include "Camera/CameraComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "GameFramework/Character.h"
 #include "DrawDebugHelpers.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PawnMovementComponent.h"
@@ -22,12 +24,15 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "HAL/PlatformTime.h"
+#include "Containers/Ticker.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "PhysicsEngine/PhysicsHandleComponent.h"
 #include "TimerManager.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogTOLGrab, Log, All);
+
+static void UpdateLiftedCollision(UPrimitiveComponent* Body);
 
 UTOLGrabComponent::UTOLGrabComponent()
 {
@@ -46,6 +51,7 @@ void UTOLGrabComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& Ou
 	DOREPLIFETIME_CONDITION(UTOLGrabComponent, ShareCount, COND_OwnerOnly);
 	DOREPLIFETIME_CONDITION(UTOLGrabComponent, ShareRequired, COND_OwnerOnly);
 	DOREPLIFETIME_CONDITION(UTOLGrabComponent, bLifted, COND_OwnerOnly);
+	DOREPLIFETIME(UTOLGrabComponent, LiftedBody);
 }
 
 int32 UTOLGrabComponent::PlayersNeeded(float MassKg) const
@@ -91,6 +97,13 @@ void UTOLGrabComponent::BeginPlay()
 void UTOLGrabComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
 	ReleaseGrab();
+	if (LiftedBody)
+	{
+		// Client: this player left while lifting - the body no longer counts as lifted here.
+		UPrimitiveComponent* Old = LiftedBody;
+		LiftedBody = nullptr;
+		UpdateLiftedCollision(Old);
+	}
 	UnbindInput();
 	if (GetWorld()) GetWorld()->GetTimerManager().ClearTimer(InputTimer);
 	if (auto* Cut = GetOwner()->FindComponentByClass<UTOLCutTraceComponent>())
@@ -130,8 +143,113 @@ static void GatherGrabbers(UWorld* World, const UPrimitiveComponent* Body, TArra
 			if (Grab->HeldComponent == Body) Out.Add(Grab);
 }
 
-// Server: the pawn collision response of bodies that are lifted right now (restored once nobody lifts them).
-static TMap<TWeakObjectPtr<UPrimitiveComponent>, ECollisionResponse> GLiftedPawnResponse;
+// Bodies lifted right now on this machine (any world) and the collision settings to restore once nobody lifts them.
+struct FTOLLiftedCollision
+{
+	ECollisionResponse PawnResponse = ECR_Block;
+	TEnumAsByte<ECanBeCharacterBase> StepUpOn = ECB_Yes;
+	bool bWaitForPawns = false; // put down inside a player: keeps ignoring pawns until nobody is inside it (BUG-002)
+};
+static TMap<TWeakObjectPtr<UPrimitiveComponent>, FTOLLiftedCollision> GLiftedBodies;
+static FTSTicker::FDelegateHandle GPawnWaitTicker;
+
+// A character whose capsule is inside Body (geometry only: the body may ignore pawns right now). The exact capsule: even
+// a shallow overlap pops the player (a 1 cm smaller capsule let a bar resting on the feet push the player 44 cm), while
+// a player standing on it or leaning against it is not inside (character movement keeps ~2 cm off floors and walls).
+static ACharacter* FindCharacterInside(const UPrimitiveComponent* Body)
+{
+	if (!IsValid(Body) || !Body->GetWorld() || !Body->GetBodyInstance()) return nullptr;
+	for (TActorIterator<ACharacter> It(Body->GetWorld()); It; ++It)
+	{
+		const UCapsuleComponent* Capsule = It->GetCapsuleComponent();
+		if (!Capsule || !Capsule->IsCollisionEnabled()) continue;
+		if (Body->OverlapComponent(Capsule->GetComponentLocation(), Capsule->GetComponentQuat(), Capsule->GetCollisionShape()))
+			return *It;
+	}
+	return nullptr;
+}
+
+// Re-checks the bodies put down inside a player until they are all clear (10 times a second, only while any waits).
+static bool TickPawnWait(float)
+{
+	TArray<UPrimitiveComponent*> Waiting;
+	for (const auto& Pair : GLiftedBodies)
+		if (Pair.Value.bWaitForPawns && Pair.Key.IsValid()) Waiting.Add(Pair.Key.Get());
+	for (UPrimitiveComponent* Body : Waiting) UpdateLiftedCollision(Body);
+	for (const auto& Pair : GLiftedBodies)
+		if (Pair.Value.bWaitForPawns && Pair.Key.IsValid()) return true;
+	GPawnWaitTicker.Reset();
+	return false;
+}
+
+// Every machine (server and clients): a body that any player lifts (LiftedBody, replicated to everyone) ignores pawns
+// and cannot be stepped on. Movement is client authoritative, so it has to ignore pawns on every client, not only on
+// the server and the carrier's machine: otherwise another player's copy still blocks that player, who stands on it and rides it
+// up into the sky (BUG-001), or pushes the other player on one machine but not on another, and that player's movement
+// is corrected back and forth (BUG-002). Put down (not lifted) it blocks pawns again - but only once no player is inside
+// it: blocking a capsule that is already inside the body pops the player out (jitter) and flings the log on the server.
+// Each machine decides from its own copy; the moment may differ a little, the result (blocking) is the same.
+static void UpdateLiftedCollision(UPrimitiveComponent* Body)
+{
+	for (auto It = GLiftedBodies.CreateIterator(); It; ++It) if (!It.Key().IsValid()) It.RemoveCurrent();
+	if (!Body) return;
+	bool bLifted = false;
+	if (IsValid(Body) && Body->GetWorld())
+		for (TActorIterator<APawn> It(Body->GetWorld()); It && !bLifted; ++It)
+			if (const UTOLGrabComponent* Grab = It->FindComponentByClass<UTOLGrabComponent>())
+				bLifted = Grab->LiftedBody == Body;
+	FTOLLiftedCollision* Saved = GLiftedBodies.Find(Body);
+	if (bLifted)
+	{
+		if (Saved) { Saved->bWaitForPawns = false; return; } // lifted again before it was clear
+		GLiftedBodies.Add(Body, { Body->GetCollisionResponseToChannel(ECC_Pawn), Body->CanCharacterStepUpOn });
+		Body->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+		Body->CanCharacterStepUpOn = ECB_No;
+		return;
+	}
+	if (!Saved) return;
+	if (const ACharacter* Inside = FindCharacterInside(Body))
+	{
+		if (!Saved->bWaitForPawns)
+		{
+			Saved->bWaitForPawns = true;
+			UE_LOG(LogTOLGrab, Log, TEXT("Lifted collision: %s put down inside %s - ignores pawns until clear (%s)."),
+				*GetNameSafe(Body->GetOwner()), *GetNameSafe(Inside), *GetNameSafe(Body->GetWorld()));
+		}
+		if (!GPawnWaitTicker.IsValid())
+			GPawnWaitTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&TickPawnWait), .1f);
+		return;
+	}
+	const FTOLLiftedCollision Old = *Saved;
+	GLiftedBodies.Remove(Body);
+	if (Old.bWaitForPawns)
+		UE_LOG(LogTOLGrab, Log, TEXT("Lifted collision: %s clear of players - blocks pawns again (%s)."),
+			*GetNameSafe(Body->GetOwner()), *GetNameSafe(Body->GetWorld()));
+	Body->SetCollisionResponseToChannel(ECC_Pawn, Old.PawnResponse);
+	Body->CanCharacterStepUpOn = Old.StepUpOn;
+}
+
+// Server: a character standing on Body. Uses the movement base (for clients it is the base they report, the server
+// trusts it) and, for the server's own pawns, a short capsule sweep down onto the body.
+static constexpr float StandProbeCm = 15.f;
+static ACharacter* FindCharacterStandingOn(UPrimitiveComponent* Body)
+{
+	if (!IsValid(Body) || !Body->GetWorld()) return nullptr;
+	for (TActorIterator<ACharacter> It(Body->GetWorld()); It; ++It)
+	{
+		ACharacter* Character = *It;
+		if (Character->GetMovementBaseObject() == Body) return Character;
+		const UCharacterMovementComponent* Move = Character->GetCharacterMovement();
+		const UCapsuleComponent* Capsule = Character->GetCapsuleComponent();
+		if (!Move || !Capsule || !Move->IsMovingOnGround()) continue; // jumping over / falling through is not standing
+		const FVector Start = Capsule->GetComponentLocation();
+		FHitResult Hit;
+		if (Body->SweepComponent(Hit, Start, Start - FVector(0.f, 0.f, StandProbeCm), Capsule->GetComponentQuat(), Capsule->GetCollisionShape())
+			&& !Hit.bStartPenetrating && Hit.ImpactNormal.Z > .5f)
+			return Character;
+	}
+	return nullptr;
+}
 
 static bool CanGrabInNetMode(const UActorComponent& Component)
 {
@@ -391,7 +509,6 @@ bool UTOLGrabComponent::JoinGrab(const FHitResult& Hit, const FVector& View, con
 void UTOLGrabComponent::RefreshShareGroup(UPrimitiveComponent* Body)
 {
 	if (!Body) return;
-	for (auto It = GLiftedPawnResponse.CreateIterator(); It; ++It) if (!It.Key().IsValid()) It.RemoveCurrent();
 	TArray<UTOLGrabComponent*> Group;
 	if (IsValid(Body)) GatherGrabbers(Body->GetWorld(), Body, Group);
 	const float Mass = BodyMass(Body);
@@ -400,27 +517,12 @@ void UTOLGrabComponent::RefreshShareGroup(UPrimitiveComponent* Body)
 	bool bWasLifted = false;
 	for (const UTOLGrabComponent* Grab : Group) bWasLifted |= Grab->bLifted;
 	for (UTOLGrabComponent* Grab : Group) Grab->SetShareState(Group.Num(), Required, bLift, Mass);
+	// A lifted body ignores pawns (here; clients follow LiftedBody): its holders walk freely and nobody can stand on it
+	// and ride it up (BUG-001). On the ground it blocks pawns again.
+	UpdateLiftedCollision(Body);
 	if (!IsValid(Body)) return;
 	// Body being destroyed (physics state gone, mass 0): the holders release it themselves; nothing to report.
-	if (!IsValidMass(Mass) && !bLift)
-	{
-		ECollisionResponse Old = ECR_Block;
-		GLiftedPawnResponse.RemoveAndCopyValue(Body, Old);
-		return;
-	}
-
-	// A lifted body ignores pawns: its holders walk freely and nobody can stand on it and ride it up (BUG-001).
-	// On the ground it blocks pawns again.
-	if (bLift && !GLiftedPawnResponse.Contains(Body))
-	{
-		GLiftedPawnResponse.Add(Body, Body->GetCollisionResponseToChannel(ECC_Pawn));
-		Body->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
-	}
-	else if (!bLift)
-	{
-		ECollisionResponse Old = ECR_Block;
-		if (GLiftedPawnResponse.RemoveAndCopyValue(Body, Old)) Body->SetCollisionResponseToChannel(ECC_Pawn, Old);
-	}
+	if (!IsValidMass(Mass) && !bLift) return;
 
 	const FString Name = GetNameSafe(Body->GetOwner());
 	if (bLift && !bWasLifted && Group.Num() > 1)
@@ -467,6 +569,7 @@ void UTOLGrabComponent::SetShareState(int32 Count, int32 Required, bool bLift, f
 		TargetLocation = Point; NetTarget = Point; NetRotation = HeldRotation; bHasNetTarget = false;
 		if (!bLifted) Status(TEXT("Grab (server): nie mozna utworzyc chwytu."), true);
 	}
+	LiftedBody = bLifted ? Body : nullptr; // replicated: every machine makes it ignore pawns
 	if (IsLocalOwner()) ApplyLocalShare();
 }
 
@@ -484,20 +587,9 @@ void UTOLGrabComponent::ApplyLocalShare()
 		if (!bAppliedLift && IsValid(Body)) ResetHoldFromBody(Body);
 	}
 	if (!bLift || Share > 1) SetRotating(false);
+	// Pawn collision of the lifted copy: UpdateLiftedCollision (OnRep_LiftedBody), the same on every machine.
 	if (GetOwnerRole() != ROLE_Authority && IsValid(Body))
 	{
-		// The local copy must not block our own walking while we lift it.
-		if (bLift && !bLocalPawnIgnored)
-		{
-			PreviousPawnResponse = Body->GetCollisionResponseToChannel(ECC_Pawn);
-			Body->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
-			bLocalPawnIgnored = true;
-		}
-		else if (!bLift && bLocalPawnIgnored)
-		{
-			Body->SetCollisionResponseToChannel(ECC_Pawn, PreviousPawnResponse);
-			bLocalPawnIgnored = false;
-		}
 		// Prediction: a solo carrier drives its copy toward the targets it sends, so it never waits a round trip.
 		// With several holders only the server knows the result of everyone's pull: the copy just follows it.
 		auto* Fragment = Cast<ATOLCutFragment>(Body->GetOwner());
@@ -621,7 +713,7 @@ void UTOLGrabComponent::BeginLocalCarry(UPrimitiveComponent* Component, const FV
 		// carry limits follow the share state (ApplyLocalShare): a too-heavy log is held but not lifted.
 		bLocalCarry = true;
 		LocalHeld = Component;
-		bLocalPredicting = false; bLocalPawnIgnored = false;
+		bLocalPredicting = false;
 		bAppliedLift = false; AppliedShare = 0;
 		LocalGrabPoint = Component->GetComponentTransform().InverseTransformPosition(GrabPoint);
 		HeldRotation = Component->GetComponentQuat();
@@ -660,11 +752,8 @@ void UTOLGrabComponent::EndLocalCarry()
 	UPrimitiveComponent* Previous = LocalHeld.Get();
 	if (Handle && Handle->GetGrabbedComponent()) DetachHandle();
 	if (IsValid(Previous))
-	{
-		if (bLocalPawnIgnored) Previous->SetCollisionResponseToChannel(ECC_Pawn, PreviousPawnResponse);
 		if (auto* Fragment = Cast<ATOLCutFragment>(Previous->GetOwner())) Fragment->SetLocallyPredicted(false);
-	}
-	bLocalPredicting = false; bLocalPawnIgnored = false;
+	bLocalPredicting = false;
 	bLocalCarry = false;
 	LocalHeld.Reset();
 	HoldDistance = 0.f; DesiredHoldDistance = 0.f;
@@ -693,6 +782,7 @@ void UTOLGrabComponent::ReleaseGrab()
 	RestoreCarryMovement();
 	HeldComponent = nullptr; HeldMassKg = 0.f; HoldDistance = 0.f; DesiredHoldDistance = 0.f; HeldBone = NAME_None;
 	ShareCount = 0; ShareRequired = 0; bLifted = false; bAppliedLift = false; AppliedShare = 0;
+	LiftedBody = nullptr;
 	bHasNetTarget = false;
 	SetComponentTickEnabled(false);
 	if (auto* Subsystem = InputSubsystem.Get()) if (RotateMapping && Subsystem->HasMappingContext(RotateMapping)) Subsystem->RemoveMappingContext(RotateMapping);
@@ -761,6 +851,9 @@ void UTOLGrabComponent::ServerSetHoldTarget_Implementation(FVector_NetQuantize10
 	const FVector Carrier = Owner->GetActorLocation();
 	const float MaxReach = FMath::Max(MinHoldDistance, MaxHoldDistance) + 200.f;
 	NetTarget = Carrier + (FVector(Target) - Carrier).GetClampedToMaxSize(MaxReach);
+	// No higher than the carrier's eyes + MaxLiftAboveViewCm (the client does the same; slack for the eye estimate).
+	if (const APawn* Pawn = Cast<APawn>(Owner))
+		NetTarget.Z = FMath::Min(NetTarget.Z, Pawn->GetPawnViewLocation().Z + FMath::Max(0.f, MaxLiftAboveViewCm) + 50.f);
 	NetRotation = Rotation.Quaternion().GetNormalized();
 	bHasNetTarget = true;
 }
@@ -792,6 +885,35 @@ void UTOLGrabComponent::OnRep_Share()
 	// Lifted / dropped / another player joined or left: carry limits, prediction and collision follow.
 	if (GetOwnerRole() == ROLE_Authority || !IsLocalOwner()) return;
 	if (bLocalCarry) ApplyLocalShare();
+}
+
+void UTOLGrabComponent::OnRep_LiftedBody(UPrimitiveComponent* OldBody)
+{
+	// Any player's lift, seen on this machine: the body ignores pawns here too (BUG-001).
+	if (OldBody != LiftedBody) UpdateLiftedCollision(OldBody);
+	UpdateLiftedCollision(LiftedBody);
+}
+
+bool UTOLGrabComponent::DropIfStoodOn()
+{
+	UPrimitiveComponent* Body = HeldComponent;
+	if (!bLifted || !IsValid(Body)) return false;
+	const ACharacter* Rider = FindCharacterStandingOn(Body);
+	if (!Rider) return false;
+	// Nobody can ride a held object: it ignores pawns everywhere, so this means a machine disagreed. Drop it for all.
+	TArray<UTOLGrabComponent*> Group;
+	GatherGrabbers(GetWorld(), Body, Group);
+	UE_LOG(LogTOLGrab, Warning, TEXT("Grab dropped: %s stands on the held object %s (%d holders)."),
+		*GetNameSafe(Rider), *GetNameSafe(Body->GetOwner()), Group.Num());
+	for (UTOLGrabComponent* Grab : Group) Grab->ReleaseGrab();
+	if (Body->IsSimulatingPhysics())
+	{
+		FVector Velocity = Body->GetPhysicsLinearVelocity().GetClampedToMaxSize(200.f);
+		Velocity.Z = FMath::Min(Velocity.Z, 0.f);
+		Body->SetPhysicsLinearVelocity(Velocity);
+		Body->SetPhysicsAngularVelocityInDegrees(Body->GetPhysicsAngularVelocityInDegrees().GetClampedToMaxSize(90.f));
+	}
+	return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -875,6 +997,8 @@ void UTOLGrabComponent::UpdateHoldTarget(float DeltaTime, const FVector& View, c
 	}
 	HoldDirection = HoldDir;
 	TargetLocation = View + HoldDir * HoldDistance;
+	// Looking up does not raise the load above head height (BUG-001).
+	TargetLocation.Z = FMath::Min(TargetLocation.Z, View.Z + FMath::Max(0.f, MaxLiftAboveViewCm));
 	// Keep only the grip target out of walls/terrain. The held body collides physically on its own; sweeping its
 	// whole AABB from the camera started inside the terrain for any log and dropped the grab on the next frame.
 	FHitResult Wall;
@@ -896,8 +1020,11 @@ void UTOLGrabComponent::ApplyHandleTarget(float DeltaTime)
 	const FVector CarrierVelocity = GroupVelocity();
 	const float MaxRelativeSpeed = MaxSwingRad * FMath::Max(HoldDistance, MinHoldDistance) + 150.f;
 	const FVector Relative = Body->GetPhysicsLinearVelocity(HeldBone) - CarrierVelocity;
-	if (Relative.SizeSquared() > FMath::Square(MaxRelativeSpeed))
-		Body->SetPhysicsLinearVelocity(CarrierVelocity + Relative.GetClampedToMaxSize(MaxRelativeSpeed), false, HeldBone);
+	FVector Velocity = CarrierVelocity + Relative.GetClampedToMaxSize(MaxRelativeSpeed);
+	// Absolute rise limit: a handle never shoots a body (or anything on it) upward (BUG-001).
+	Velocity.Z = FMath::Min(Velocity.Z, FMath::Max(10.f, MaxRiseSpeed));
+	if (!Velocity.Equals(Body->GetPhysicsLinearVelocity(HeldBone), 1.f))
+		Body->SetPhysicsLinearVelocity(Velocity, false, HeldBone);
 	const float MaxSpinDeg = FMath::RadiansToDegrees(MaxSwingRad) * 1.5f;
 	const FVector Spin = Body->GetPhysicsAngularVelocityInDegrees(HeldBone);
 	if (Spin.SizeSquared() > FMath::Square(MaxSpinDeg))
@@ -921,6 +1048,7 @@ void UTOLGrabComponent::TickServerRemote(float DeltaTime)
 	if (FVector::Dist(GetOwner()->GetActorLocation(), CurrentGrab) > FMath::Max(1.f, MaxGrabDistance) + FMath::Max(1.f, BreakDistance) + LatencySlack)
 	{ ReleaseGrab(); Status(TEXT("Grab (server): puszczono - obiekt poza zasiegiem."), true); return; }
 	if (!bLifted) return; // too heavy for the players holding it: it stays on the ground
+	if (DropIfStoodOn()) return;
 	if (bHasNetTarget) { TargetLocation = NetTarget; HeldRotation = NetRotation; }
 	if (FVector::Dist(CurrentGrab, TargetLocation) > FMath::Max(1.f, BreakDistance) + LatencySlack)
 	{ ReleaseGrab(); Status(TEXT("Grab (server): puszczono - przekroczono odleglosc chwytu."), true); return; }
@@ -960,6 +1088,7 @@ void UTOLGrabComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAct
 	if (FVector::Dist(View, CurrentGrab) > FMath::Max(1.f, MaxGrabDistance) + FMath::Max(1.f, BreakDistance))
 	{ ReleaseGrab(); Status(TEXT("Grab: puszczono - obiekt poza zasiegiem."), true); return; }
 	if (!bLifted) { ShowShareHint(); return; } // too heavy for the players holding it: wait for more
+	if (DropIfStoodOn()) return;
 	UpdateHoldTarget(DeltaTime, View, Rotation, HeldComponent);
 	if (FVector::Dist(CurrentGrab, TargetLocation) > FMath::Max(1.f, BreakDistance))
 	{ ReleaseGrab(); Status(TEXT("Grab: puszczono - przekroczono odleglosc chwytu."), true); return; }

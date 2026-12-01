@@ -87,6 +87,13 @@ public:
 	int32 MaxGrabbers = 4;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="1"))
 	float BreakDistance = 250.f;
+	/** The hold point never goes higher than this above the carrier's eyes (BUG-001: no lifting things - or players -
+	 * into the sky by looking up). The server applies the same limit to the targets clients send. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="0"))
+	float MaxLiftAboveViewCm = 50.f;
+	/** Fastest a held body may move upward (cm/s). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="10"))
+	float MaxRiseSpeed = 300.f;
 	/** Chaos handle drives are acceleration based. Scale their response by mass without overriding body mass. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Physics", meta=(ClampMin="0.1"))
 	float ReferenceMassKg = 5.f;
@@ -133,6 +140,11 @@ public:
 	int32 ShareRequired = 0;
 	UPROPERTY(Transient, BlueprintReadOnly, ReplicatedUsing=OnRep_Share, Category="Grab")
 	bool bLifted = false;
+	/** The body this player lifts right now (server decides, replicated to everyone). Every machine makes a lifted body
+	 * ignore pawns: movement is client authoritative, so a body that still blocks pawns on one player's machine lets
+	 * that player stand on it and ride it up (BUG-001). */
+	UPROPERTY(Transient, BlueprintReadOnly, ReplicatedUsing=OnRep_LiftedBody, Category="Grab")
+	TObjectPtr<UPrimitiveComponent> LiftedBody;
 	/** Total mass this player's share of the load feels like (HeldMassKg / players holding it). */
 	UFUNCTION(BlueprintPure, Category="Grab")
 	float GetCarryMassKg() const { return HeldMassKg / FMath::Max(1, ShareCount); }
@@ -191,7 +203,6 @@ private:
 	bool bJumpDisabledByCarry = false;
 	FQuat HeldRotation = FQuat::Identity;
 	FName HeldBone;
-	ECollisionResponse PreviousPawnResponse = ECR_Block;
 	float OldLinearStiffness = 0, OldLinearDamping = 0, OldAngularStiffness = 0, OldAngularDamping = 0;
 	float OldInterpolationSpeed = 0;
 	bool bOldInterpolate = false;
@@ -202,6 +213,10 @@ private:
 	void OnRep_HeldComponent();
 	UFUNCTION()
 	void OnRep_Share();
+	UFUNCTION()
+	void OnRep_LiftedBody(UPrimitiveComponent* OldBody);
+	/** Server: someone stands on the lifted body -> every holder drops it (BUG-001 backstop). */
+	bool DropIfStoodOn();
 	bool IsLocalOwner() const;
 	/** Server / standalone: joins the players holding the hit body (the handle attaches once enough players hold it). */
 	bool JoinGrab(const FHitResult& Hit, const FVector& View, const FVector& ViewDirection);
@@ -224,8 +239,6 @@ private:
 	int32 AppliedShare = 0;
 	/** Client: own copy of the log is driven by the local handle (solo carry only). */
 	bool bLocalPredicting = false;
-	/** Client: own copy ignores pawns (PreviousPawnResponse holds the old response). */
-	bool bLocalPawnIgnored = false;
 	double LastHintTime = 0.0;
 	/** Carry effects on the player's own machine: walk/jump limits, carry input context, local tick. */
 	void BeginLocalCarry(UPrimitiveComponent* Component, const FVector& GrabPoint);
