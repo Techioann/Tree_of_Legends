@@ -25,6 +25,7 @@
 #include "EngineUtils.h"
 #include "HAL/PlatformTime.h"
 #include "Containers/Ticker.h"
+#include "TOLRemotePlayerSmoothing.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "PhysicsEngine/PhysicsHandleComponent.h"
@@ -92,10 +93,13 @@ void UTOLGrabComponent::BeginPlay()
 		Cut->OnSegmentCutCompleted.AddUniqueDynamic(this, &UTOLGrabComponent::OnTreeCut);
 	GetWorld()->GetTimerManager().SetTimer(InputTimer, this, &UTOLGrabComponent::UpdateInputBinding, .1f, true);
 	UpdateInputBinding();
+	// The host's view of other players (and of the logs in their hands): smoothed turning and walking.
+	TOLRemotePlayerSmoothing::Track(Cast<ACharacter>(GetOwner()));
 }
 
 void UTOLGrabComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
+	TOLRemotePlayerSmoothing::Untrack(Cast<ACharacter>(GetOwner()));
 	ReleaseGrab();
 	if (LiftedBody)
 	{
@@ -571,6 +575,14 @@ void UTOLGrabComponent::SetShareState(int32 Count, int32 Required, bool bLift, f
 	}
 	LiftedBody = bLifted ? Body : nullptr; // replicated: every machine makes it ignore pawns
 	if (IsLocalOwner()) ApplyLocalShare();
+	else if (GetOwnerRole() == ROLE_Authority)
+	{
+		// The server's copy of a client's pawn walks with the same carry limits as the client. Movement is client
+		// authoritative: at full speed here every received move overshot and was then set back to the client's
+		// position, so the host saw the carrier - and the log in his hands - jerk back and forth.
+		RestoreCarryMovement();
+		if (bLifted) ApplyCarryMovement(GetCarryMassKg());
+	}
 }
 
 void UTOLGrabComponent::ApplyLocalShare()
@@ -655,7 +667,8 @@ FVector UTOLGrabComponent::GroupVelocity() const
 void UTOLGrabComponent::ApplyCarryMovement(float Mass)
 {
 	// Carrying is as heavy for the legs as for the camera: slow walking down with mass, restored on release.
-	// Multiplayer: movement is client authoritative (B_Character), so this only matters on the carrier's machine.
+	// Multiplayer: movement is client authoritative (B_Character); the carrier's machine and the server apply the same
+	// limits (SetShareState), so the server's copy of the pawn moves like the client's.
 	auto* Move = GetOwner()->FindComponentByClass<UCharacterMovementComponent>();
 	if (!Move || WalkSpeedBeforeCarry > 0.f) return;
 	const float MassFactor = FMath::Clamp(Mass / FMath::Max(.1f, ReferenceMassKg), 1.f, 100.f);

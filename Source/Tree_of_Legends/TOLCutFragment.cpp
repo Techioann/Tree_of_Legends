@@ -69,14 +69,24 @@ void ATOLCutFragment::Tick(float DeltaSeconds)
 	if (Spin > KINDA_SMALL_NUMBER)
 		PredictedRotation = (FQuat(NetAngularVelocityDeg / Spin, FMath::DegreesToRadians(Spin * Ahead)) * NetRotation).GetNormalized();
 	const FVector Current = GetActorLocation();
-	if (FVector::DistSquared(Current, Predicted) > FMath::Square(500.f))
+	// The shown velocity of this copy; kept in ComponentVelocity, so GetVelocity() is right on clients too.
+	FVector& Velocity = CutMesh->ComponentVelocity;
+	if (FVector::DistSquared(Current, Predicted) > FMath::Square(500.f) || DeltaSeconds <= 0.f)
 	{
+		Velocity = NetLinearVelocity;
 		SetActorLocationAndRotation(Predicted, PredictedRotation, false, nullptr, ETeleportType::TeleportPhysics);
 		return;
 	}
-	// Exponential glide: removes the steps between updates without visible delay (the prediction covers the latency).
-	const float Alpha = 1.f - FMath::Exp(-18.f * DeltaSeconds);
-	SetActorLocationAndRotation(FMath::Lerp(Current, Predicted, Alpha),
+	// Critically damped spring toward the predicted state, with the server's velocity as the target velocity.
+	// Updates arrive unevenly (internet jitter) and every new one shifts the prediction a little: an exponential glide
+	// turned each shift into a sudden change of speed (a visible tremble while carried); the spring keeps the speed
+	// continuous. Implicit step: stable for any frame time.
+	constexpr float Stiffness = 16.f; // 1/s
+	const float Dt = DeltaSeconds;
+	Velocity = (Velocity + Dt * (FMath::Square(Stiffness) * (Predicted - Current) + 2.f * Stiffness * NetLinearVelocity))
+		/ (1.f + 2.f * Stiffness * Dt + FMath::Square(Stiffness * Dt));
+	const float Alpha = 1.f - FMath::Exp(-18.f * Dt);
+	SetActorLocationAndRotation(Current + Velocity * Dt,
 		FQuat::Slerp(GetActorQuat(), PredictedRotation, Alpha).GetNormalized(), false, nullptr, ETeleportType::TeleportPhysics);
 }
 
@@ -84,6 +94,8 @@ void ATOLCutFragment::SetLocallyPredicted(bool bPredicted)
 {
 	if (bLocallyPredicted == bPredicted || HasAuthority() || !CutMesh) return;
 	bLocallyPredicted = bPredicted;
+	// Released: follow the server from the speed the body has now, without a jolt.
+	if (!bPredicted) CutMesh->ComponentVelocity = CutMesh->GetPhysicsLinearVelocity();
 	// Carried here: the local handle needs a simulating body. Released: back to following the server (Tick).
 	CutMesh->SetSimulatePhysics(bPredicted);
 	if (bPredicted)
