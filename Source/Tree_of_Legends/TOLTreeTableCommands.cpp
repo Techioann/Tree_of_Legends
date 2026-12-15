@@ -8,6 +8,7 @@
 
 #include "CoreMinimal.h"
 #include "HAL/IConsoleManager.h"
+#include "UObject/UObjectGlobals.h"
 #include "Engine/DataTable.h"
 #include "StructUtils/UserDefinedStruct.h"
 #include "EdGraphSchema_K2.h"
@@ -27,7 +28,7 @@ namespace
 		for (const FStructVariableDescription& Var : FStructureEditorUtils::GetVarDesc(Struct))
 			if (Normalized(Var.FriendlyName)==Normalized(Name))
 			{
-				UE_LOG(LogTemp, Display, TEXT("TOL.AddTreeDensityColumn: %s already has column \"%s\"."),*Struct->GetName(),*Var.FriendlyName);
+				UE_LOG(LogTemp, Display, TEXT("TOL: %s already has column \"%s\"."),*Struct->GetName(),*Var.FriendlyName);
 				return false;
 			}
 		TSet<FGuid> Before;
@@ -37,7 +38,7 @@ namespace
 		Type.PinSubCategory=UEdGraphSchema_K2::PC_Double;
 		if (!FStructureEditorUtils::AddVariable(Struct,Type))
 		{
-			UE_LOG(LogTemp, Error, TEXT("TOL.AddTreeDensityColumn: adding a column to %s failed."),*Struct->GetName());
+			UE_LOG(LogTemp, Error, TEXT("TOL: adding a column to %s failed."),*Struct->GetName());
 			return false;
 		}
 		FGuid Added;
@@ -83,6 +84,29 @@ static FAutoConsoleCommand GTOLAddTreeDensityColumnCommand(
 		}
 		UE_LOG(LogTemp, Display, TEXT("TOL.AddTreeDensityColumn: added \"%s\" to %s (%s), %d row(s) set to %.0f. Save both assets."),
 			DensityColumn,*Struct->GetName(),*Table->GetName(),Table->GetRowMap().Num(),Default);
+	}));
+
+// DT_Axe (Blueprint struct S_Axe) gets a "Repair Cost" column: what the shop charges to restore the equipped axe's
+// durability (UTOLCutTraceComponent::RepairAxe). 0 = free repair.
+static FAutoConsoleCommand GTOLAddAxeRepairColumnCommand(
+	TEXT("TOL.AddAxeRepairColumn"),
+	TEXT("Adds the Float column \"Repair Cost\" (0 = free) to the axe table's row struct. ")
+	TEXT("Optional argument: the axe DataTable path (/Game/Data/DT_Axe.DT_Axe). Save S_Axe and DT_Axe afterwards."),
+	FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+	{
+		const FString Path=Args.Num()>0 ? Args[0] : TEXT("/Game/Data/DT_Axe.DT_Axe");
+		UDataTable* Table=LoadObject<UDataTable>(nullptr,*Path);
+		UUserDefinedStruct* Struct=Table ? Cast<UUserDefinedStruct>(const_cast<UScriptStruct*>(Table->GetRowStruct())) : nullptr;
+		if (!Struct)
+		{
+			UE_LOG(LogTemp, Error, TEXT("TOL.AddAxeRepairColumn: %s is missing or has no Blueprint row struct."),*Path);
+			return;
+		}
+		if (!AddFloatColumn(Struct,TEXT("Repair Cost"),0.0,
+			TEXT("Shop price to repair this axe to full durability. 0 = free.")))
+			return;
+		UE_LOG(LogTemp, Display, TEXT("TOL.AddAxeRepairColumn: added \"Repair Cost\" to %s (%s). Save both assets."),
+			*Struct->GetName(),*Table->GetName());
 	}));
 
 #endif

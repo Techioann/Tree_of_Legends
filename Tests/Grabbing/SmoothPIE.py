@@ -2,8 +2,10 @@
 PIE as Listen Server with 2 instances (host + client), map TEST. First make a light log, then run from the Cmd box:
     py "<project>/Tests/Grabbing/ResetPIE.py"
     py "<project>/Tests/Grabbing/MakeLogPIE.py" 0.5 0.7
-    py "<project>/Tests/Grabbing/SmoothPIE.py" [host|client]
+    py "<project>/Tests/Grabbing/SmoothPIE.py" [host|client|c2c]
       host / client - who carries (default: client); the other player watches from where he stands
+      c2c - client to client: 3 instances (Tests/Multiplayer/SetPIEPlayers.py 3); client 1 carries, client 2 is the
+            observer and the host is a second observer (keys host_world / host_rel). Add lag with NetLagPIE.py.
       fast - swing the view +-90 deg instead of +-35 (fast mouse)
 The carrier grabs the nearest log, lifts it (t 0.3..1), swings the view +-35 deg (t 1..2.6), walks forward with it
 (t 2.6..4.2) and lets go at 4.6 s. Every frame:
@@ -18,8 +20,9 @@ from pathlib import Path
 
 saved = Path(unreal.Paths.project_saved_dir())
 args = sys.argv[1:]
-mode = 'host' if 'host' in args else 'client'
-out = saved / ('SmoothPIEResults_%s%s.json' % (mode, '_fast' if 'fast' in args else ''))
+mode = 'host' if 'host' in args else ('c2c' if 'c2c' in args else 'client')
+tag = next((a[4:] for a in args if a.startswith('tag=')), '')  # e.g. tag=ping50 -> separate result file per run
+out = saved / ('SmoothPIEResults_%s%s%s.json' % (mode, '_fast' if 'fast' in args else '', '_' + tag if tag else ''))
 GRAB = '/Game/Inputs/Keys/IA_Grabbing'
 MOVE = '/Game/Inputs/Keys/IA_Movement'
 LIFT_AT, SWING_AT, WALK_AT, STOP_AT, RELEASE_AT, END_AT = 0.3, 1.0, 2.6, 4.2, 4.6, 6.0
@@ -83,17 +86,39 @@ server = next((w for w in worlds if unreal.SystemLibrary.is_server(w)), None)
 clients = [w for w in worlds if w != server]
 r = {'carrier': mode, 'frames': []}
 try:
-    assert server and len(clients) == 1, 'need a PIE listen server + exactly 1 client'
-    cw, ow = (clients[0], server) if mode == 'client' else (server, clients[0])
+    extra = {}  # more observers: name -> world
+    if mode == 'c2c':
+        assert server and len(clients) >= 2, 'need a PIE listen server + 2 clients (SetPIEPlayers.py 3)'
+        cw, ow = clients[0], clients[1]
+        extra['host'] = server
+    else:
+        assert server and len(clients) == 1, 'need a PIE listen server + exactly 1 client'
+        cw, ow = (clients[0], server) if mode == 'client' else (server, clients[0])
     pawn = unreal.GameplayStatics.get_player_character(cw, 0)
     cam = pawn.get_component_by_class(unreal.CameraComponent)
-    logs = {w: {a.get_name(): a for a in unreal.GameplayStatics.get_all_actors_of_class(w, unreal.TOLCutFragment)} for w in (cw, ow)}
+    logs = {w: {a.get_name(): a for a in unreal.GameplayStatics.get_all_actors_of_class(w, unreal.TOLCutFragment)}
+            for w in [cw, ow] + list(extra.values())}
     assert logs[cw], 'no log - run MakeLogPIE.py 0.5 0.7 first'
     log = min(logs[cw].values(), key=lambda a: (a.get_actor_location() - pawn.get_actor_location()).length())
     # Actor names can differ between machines: the other copy is the one at the same place.
     other = min(logs[ow].values(), key=lambda a: (a.get_actor_location() - log.get_actor_location()).length(), default=None)
     assert other and (other.get_actor_location() - log.get_actor_location()).length() < 30, 'the log is missing on the other machine'
+    extra_logs = {}
+    for name, ew in extra.items():
+        e = min(logs[ew].values(), key=lambda a: (a.get_actor_location() - log.get_actor_location()).length(), default=None)
+        assert e and (e.get_actor_location() - log.get_actor_location()).length() < 30, 'the log is missing on ' + name
+        extra_logs[name] = e
     r['log'] = log.get_name()
+    carrier_name = pawn.player_state.get_player_name() if pawn.player_state else ''
+
+    def twin_of(w):
+        # The carrier's character as machine w draws it (by player name: with 3 players "not my pawn" is ambiguous).
+        own = unreal.GameplayStatics.get_player_character(w, 0)
+        chars = [p for p in unreal.GameplayStatics.get_all_actors_of_class(w, unreal.Character) if p != own]
+        named = [p for p in chars if p.player_state and p.player_state.get_player_name() == carrier_name]
+        return (named or chars or [None])[0]
+
+    twins = {w: twin_of(w) for w in [ow] + list(extra.values())}
 
     def closest(point):
         c = log.cut_mesh.get_closest_point_on_collision(point)
@@ -157,9 +182,16 @@ try:
             cam_tf, log_tf, other_tf = cam.get_world_transform(), log.get_actor_transform(), other.get_actor_transform()
             # The carrier as the observer sees him (the drawn mesh, with network smoothing): the log should sit still
             # in his hands, not wobble against them.
-            twin = next((p for p in unreal.GameplayStatics.get_all_actors_of_class(ow, unreal.Character)
-                         if p != unreal.GameplayStatics.get_player_character(ow, 0)), None)
+            twin = twins[ow]
             twin_mesh = twin.get_component_by_class(unreal.SkeletalMeshComponent) if twin else None
+            for ename, ew in extra.items():
+                etf = extra_logs[ename].get_actor_transform()
+                etwin = twins[ew]
+                emesh = etwin.get_component_by_class(unreal.SkeletalMeshComponent) if etwin else None
+                for name, local in points.items():
+                    frame[ename + '_world' + name] = lst(etf.transform_location(local))
+                    if emesh:
+                        frame[ename + '_rel' + name] = lst(emesh.get_world_rotation().quaternion().unrotate_vector(etf.transform_location(local) - emesh.get_world_location()))
             for name, local in points.items():
                 p_c = log_tf.transform_location(local)
                 frame['carrier_cam' + name] = lst(cam_tf.inverse_transform_location(p_c))
@@ -191,26 +223,49 @@ try:
         stats = {}
         phases = {'swing': (SWING_AT + .1, WALK_AT), 'walk': (WALK_AT + .2, STOP_AT), 'all': (SWING_AT, RELEASE_AT),
                   'release': (RELEASE_AT - .1, END_AT)}
+        observers = ['observer'] + list(extra)
+        keys = ['carrier_cam', 'carrier_world'] + [o + s for o in observers for s in ('_world', '_rel')]
         for phase, (a, b) in phases.items():
-            stats[phase] = {key + name: flicker(f, key + name, a, b)
-                            for key in ('carrier_cam', 'carrier_world', 'observer_world', 'observer_rel') for name in points}
+            stats[phase] = {key + name: flicker(f, key + name, a, b) for key in keys for name in points}
         r['stats'] = stats
-        gaps = [math.dist(x['carrier_world'], x['observer_world']) for x in held]
-        r['gap_cm'] = {'mean': round(sum(gaps) / max(1, len(gaps)), 2), 'max': round(max(gaps or [0]), 2)}
-        # After letting go both machines show the same resting log.
         last = f[-1]
-        r['gap_after_release_cm'] = round(max(math.dist(last['carrier_world' + n], last['observer_world' + n]) for n in points), 2)
-        s_all = stats['all']
+        r['gap_cm'], r['gap_after_release_cm'] = {}, {}
+        for o in observers:
+            # How far behind the observer's copy is while carrying (network delay x speed), and that both agree at rest.
+            gaps = [math.dist(x['carrier_world'], x[o + '_world']) for x in held if x.get(o + '_world')]
+            r['gap_cm'][o] = {'mean': round(sum(gaps) / max(1, len(gaps)), 2), 'max': round(max(gaps or [0]), 2)}
+            r['gap_after_release_cm'][o] = round(max(math.dist(last['carrier_world' + n], last[o + '_world' + n]) for n in points), 2)
+        # Ping each player really had (server view), for the report.
+        try:
+            gs = unreal.GameplayStatics.get_game_state(server)
+            r['ping_ms'] = {ps.get_player_name(): round(ps.get_ping_in_milliseconds(), 1) for ps in gs.player_array}
+        except Exception as e:
+            r['ping_ms'] = str(e)
         checks = [('log carried through the whole run', len(held) >= .8 * len([x for x in f if SWING_AT <= x['t'] < RELEASE_AT - .1]))]
         for phase in ('all', 'release'):
-            for key in ('carrier_cam', 'observer_world', 'observer_rel'):
+            for key in ['carrier_cam'] + [o + s for o in observers for s in ('_world', '_rel')]:
+                if mode == 'c2c' and phase == 'release' and key.endswith('_rel'):
+                    continue  # let go: the log is no longer in his hands, its bounce on the ground is not a carry wobble
                 worst = [stats[phase][key + n] for n in points if stats[phase][key + n]]
                 p95 = max((s['p95'] for s in worst), default=99)
                 mx = max((s['max'] for s in worst), default=99)
-                lim_p95, lim_max = (REL_P95_MAX, REL_MAX) if key == 'observer_rel' else (FLICKER_P95_MAX, FLICKER_MAX)
+                lim_p95, lim_max = (REL_P95_MAX, REL_MAX) if key.endswith('_rel') else (FLICKER_P95_MAX, FLICKER_MAX)
+                if mode == 'c2c' and not key.endswith('_rel'):
+                    # 3 PIE instances run at ~75 fps: the log's own path (curve between frames) already measures ~0.8 cm
+                    # on the carrier's machine. Budget = the carrier's own world motion + what the network may add.
+                    own = [stats[phase]['carrier_world' + n] for n in points if stats[phase]['carrier_world' + n]]
+                    lim_p95 = max((s['p95'] for s in own), default=0) + FLICKER_P95_MAX
+                    lim_max = max((s['max'] for s in own), default=0) + FLICKER_MAX
                 checks.append(('%s %s (grip + both ends): flicker p95 %.2f <= %.1f cm and max %.2f <= %.1f cm' % (
                     phase, key, p95, lim_p95, mx, lim_max), p95 <= lim_p95 and mx <= lim_max))
-        checks.append(('after release both machines agree within 5 cm (%.1f)' % r['gap_after_release_cm'], r['gap_after_release_cm'] <= 5))
+        for o in observers:
+            g = r['gap_after_release_cm'][o]
+            checks.append(('after release %s agrees with the carrier within 5 cm (%.1f)' % (o, g), g <= 5))
+        # A frame over 50 ms means the editor was throttled (window lost focus -> 8 fps = 0.125 s frames): every remote
+        # body then moves a whole 1/8 s at once and the flicker numbers mean nothing. Keep the editor in front, repeat.
+        hitches = [round(x['dt'], 3) for x in f if x['dt'] > 0.05]
+        r['hitches'] = hitches
+        checks.append(('no editor hitch (frames over 50 ms: %d) - otherwise repeat the run' % len(hitches), not hitches))
         r['checks'] = [{'check': c, 'pass': bool(ok)} for c, ok in checks]
         r['pass'] = all(ok for _, ok in checks)
         out.write_text(json.dumps(r, indent=1, default=str))

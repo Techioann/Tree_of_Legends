@@ -209,6 +209,29 @@ public:
 	UFUNCTION(BlueprintCallable, Category="Cutting|Axe")
 	void BuyAxe(FDataTableRowHandle Row);
 
+	/** Shop: pays the equipped axe's "Repair Cost" (DT_Axe; missing column = free) and restores full durability
+	 * (on the server). Rejected when the axe is already full or the player can't afford it. */
+	UFUNCTION(BlueprintCallable, Category="Cutting|Axe")
+	void RepairAxe();
+
+	/** Full durability of the equipped axe: DT_Axe "Durability", else NewAxeDurability. */
+	UFUNCTION(BlueprintPure, Category="Cutting|Axe")
+	double GetAxeMaxDurability() const;
+
+	/** Price to repair the equipped axe now: DT_Axe "Repair Cost" (the price at 0 durability) times the missing part of
+	 * its durability, rounded up to cents (0 when the column or the axe is missing, or the axe is not worn). */
+	UFUNCTION(BlueprintPure, Category="Cutting|Axe")
+	double GetAxeRepairCost() const;
+
+	/** Shop slot button for DT_Axe row Row: "BUY" / "FREE" for other axes; for the equipped one "REPAIR $5" /
+	 * "REPAIR FREE" while worn, "EQUIPPED" when full. bEnabled also checks the player's money. */
+	UFUNCTION(BlueprintPure, Category="Cutting|Axe")
+	void GetShopSlotState(FDataTableRowHandle Row, FText& ButtonText, bool& bEnabled) const;
+
+	/** Shop slot button pressed: repairs the equipped axe, otherwise buys Row. */
+	UFUNCTION(BlueprintCallable, Category="Cutting|Axe")
+	void ShopSlotPressed(FDataTableRowHandle Row);
+
 	/** Shows (axe in hand) or hides (empty hand) the "Axe" component on every machine. */
 	UFUNCTION(BlueprintCallable, Category="Cutting|Axe")
 	void SetAxeInHand(bool bInHand);
@@ -220,6 +243,8 @@ public:
 	void ServerSetAxeInHand(bool bInHand);
 	UFUNCTION(Server, Reliable)
 	void ServerBuyAxe(FDataTableRowHandle Row);
+	UFUNCTION(Server, Reliable)
+	void ServerRepairAxe();
 	/** Applies to future activations only; never reprices existing trees/fragments. */
 	UFUNCTION(BlueprintCallable, Category="Cutting|Value")
 	bool SetDormantTreeUnitPrice(UStaticMesh* Model, int64 PricePerM3Minor);

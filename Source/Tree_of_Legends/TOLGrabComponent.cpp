@@ -233,6 +233,58 @@ static void UpdateLiftedCollision(UPrimitiveComponent* Body)
 	Body->CanCharacterStepUpOn = Old.StepUpOn;
 }
 
+// Client: this machine's own hand on a log it carries together with other players (shared carry, no prediction). The
+// log's copy is placed by ATOLCutFragment::Tick from the server's state, moved on by how far this player's hold target
+// went since the server saw it (one round trip ago) - so the log stays in this player's hands instead of trailing a
+// round trip (+ smoothing) behind them. Keyed by the body: in PIE several worlds run in one process.
+struct FTOLLocalShareGrip
+{
+	FVector LocalGrip = FVector::ZeroVector;        // grip point in the body's space
+	TArray<TPair<double, FVector>> Targets;         // (world time, hold target), oldest first
+};
+static TMap<TWeakObjectPtr<const UPrimitiveComponent>, FTOLLocalShareGrip> GLocalShareGrips;
+static constexpr double LocalShareHistorySeconds = 1.0;
+
+static void RecordLocalShareGrip(const UPrimitiveComponent* Body, const FVector& LocalGrip, const FVector& Target, double Now)
+{
+	for (auto It = GLocalShareGrips.CreateIterator(); It; ++It) if (!It.Key().IsValid()) It.RemoveCurrent();
+	FTOLLocalShareGrip& Grip = GLocalShareGrips.FindOrAdd(Body);
+	Grip.LocalGrip = LocalGrip;
+	if (!Grip.Targets.IsEmpty() && Now < Grip.Targets.Last().Key) Grip.Targets.Reset(); // new PIE session / time reset
+	Grip.Targets.Emplace(Now, Target);
+	int32 Old = 0;
+	while (Old + 2 < Grip.Targets.Num() && Grip.Targets[Old + 1].Key < Now - LocalShareHistorySeconds) ++Old;
+	if (Old > 0) Grip.Targets.RemoveAt(0, Old, EAllowShrinking::No);
+}
+
+static void ForgetLocalShareGrip(const UPrimitiveComponent* Body)
+{
+	GLocalShareGrips.Remove(Body);
+}
+
+/** Used by ATOLCutFragment (declared there): this machine's grip on Body in a shared carry, its hold target now and the
+ * one it had LagSeconds ago (what the server's latest state of the body answers). False when this player does not
+ * hold Body together with others. */
+bool TOLGetLocalShareGrip(const UPrimitiveComponent* Body, double LagSeconds, FVector& OutLocalGrip, FVector& OutTargetNow, FVector& OutTargetThen)
+{
+	const FTOLLocalShareGrip* Grip = Body ? GLocalShareGrips.Find(Body) : nullptr;
+	if (!Grip || Grip->Targets.IsEmpty()) return false;
+	OutLocalGrip = Grip->LocalGrip;
+	OutTargetNow = Grip->Targets.Last().Value;
+	const double When = Grip->Targets.Last().Key - FMath::Max(0.0, LagSeconds);
+	OutTargetThen = Grip->Targets[0].Value;
+	for (int32 i = Grip->Targets.Num() - 1; i > 0; --i)
+	{
+		const TPair<double, FVector>& A = Grip->Targets[i - 1];
+		const TPair<double, FVector>& B = Grip->Targets[i];
+		if (A.Key > When) continue;
+		const double Span = B.Key - A.Key;
+		OutTargetThen = Span > 0.0 ? FMath::Lerp(A.Value, B.Value, FMath::Clamp((When - A.Key) / Span, 0.0, 1.0)) : B.Value;
+		break;
+	}
+	return true;
+}
+
 // Server: a character standing on Body. Uses the movement base (for clients it is the base they report, the server
 // trusts it) and, for the server's own pawns, a short capsule sweep down onto the body.
 static constexpr float StandProbeCm = 15.f;
@@ -498,8 +550,7 @@ bool UTOLGrabComponent::JoinGrab(const FHitResult& Hit, const FVector& View, con
 	Component->OnComponentPhysicsStateChanged.AddUniqueDynamic(this, &UTOLGrabComponent::OnHeldPhysicsChanged);
 	LocalGrabPoint = Component->GetComponentTransform().InverseTransformPosition(Hit.ImpactPoint);
 	HeldRotation = Component->GetComponentQuat();
-	HoldDistance = FMath::Clamp(float(FVector::Dist(View, Hit.ImpactPoint)), FMath::Max(1.f, MinHoldDistance), FMath::Max(MinHoldDistance, MaxHoldDistance));
-	DesiredHoldDistance = HoldDistance;
+	StartHoldDistance(FVector::Dist(View, Hit.ImpactPoint));
 	HoldDirection = ViewDirection.GetSafeNormal();
 	TargetLocation = Hit.ImpactPoint;
 	NetTarget = Hit.ImpactPoint; NetRotation = HeldRotation; bHasNetTarget = false;
@@ -634,12 +685,12 @@ void UTOLGrabComponent::ResetHoldFromBody(const UPrimitiveComponent* Body)
 	FVector View; FRotator Rotation;
 	if (GetPlayerView(View, Rotation))
 	{
-		HoldDistance = FMath::Clamp(float(FVector::Dist(View, Point)), FMath::Max(1.f, MinHoldDistance), FMath::Max(MinHoldDistance, MaxHoldDistance));
+		StartHoldDistance(FVector::Dist(View, Point));
 		// Start from where the body is; the swing limit then brings it in front of the camera.
 		HoldDirection = (Point - View).GetSafeNormal();
 		if (HoldDirection.IsNearlyZero()) HoldDirection = Rotation.Vector();
 	}
-	DesiredHoldDistance = HoldDistance;
+	else DesiredHoldDistance = HoldDistance;
 }
 
 void UTOLGrabComponent::ShowShareHint()
@@ -733,17 +784,16 @@ void UTOLGrabComponent::BeginLocalCarry(UPrimitiveComponent* Component, const FV
 		FVector View; FRotator Rotation;
 		if (GetPlayerView(View, Rotation))
 		{
-			HoldDistance = FMath::Clamp(float(FVector::Dist(View, GrabPoint)), FMath::Max(1.f, MinHoldDistance), FMath::Max(MinHoldDistance, MaxHoldDistance));
+			StartHoldDistance(FVector::Dist(View, GrabPoint));
 			// Start from where the body is; the swing limit then brings it in front of the camera.
 			HoldDirection = (GrabPoint - View).GetSafeNormal();
 			if (HoldDirection.IsNearlyZero()) HoldDirection = Rotation.Vector();
 		}
 		else
 		{
-			HoldDistance = FMath::Max(1.f, MinHoldDistance);
+			HoldDistance = DesiredHoldDistance = FMath::Max(1.f, MinHoldDistance);
 			HoldDirection = GetOwner()->GetActorForwardVector();
 		}
-		DesiredHoldDistance = HoldDistance;
 		TargetLocation = GrabPoint;
 		LastTargetSendTime = 0.0;
 		SetComponentTickEnabled(true);
@@ -763,6 +813,7 @@ void UTOLGrabComponent::EndLocalCarry()
 	bAppliedLift = false; AppliedShare = 0;
 	if (!bLocalCarry) return;
 	UPrimitiveComponent* Previous = LocalHeld.Get();
+	ForgetLocalShareGrip(Previous);
 	if (Handle && Handle->GetGrabbedComponent()) DetachHandle();
 	if (IsValid(Previous))
 		if (auto* Fragment = Cast<ATOLCutFragment>(Previous->GetOwner())) Fragment->SetLocallyPredicted(false);
@@ -960,6 +1011,17 @@ void UTOLGrabComponent::RotateHeldObject(FVector2D MouseDelta)
 	HeldRotation = (Yaw * Pitch * HeldRotation).GetNormalized();
 }
 
+void UTOLGrabComponent::StartHoldDistance(double DistanceFromView)
+{
+	// Held in the hands (MinHoldDistance..MaxHoldDistance from the eyes). Grabbed further away: hold it where it is
+	// and let TickComponent glide it in (HoldDistanceSpeed) - a jump straight to the hands would exceed BreakDistance.
+	const float Near = FMath::Max(1.f, MinHoldDistance);
+	const float Far = FMath::Max(Near, MaxHoldDistance);
+	const float Distance = FMath::IsFinite(DistanceFromView) ? float(DistanceFromView) : Near;
+	DesiredHoldDistance = FMath::Clamp(Distance, Near, Far);
+	HoldDistance = FMath::Clamp(Distance, Near, FMath::Max(Far, MaxGrabDistance));
+}
+
 void UTOLGrabComponent::AdjustHoldDistance(float DeltaCentimeters)
 {
 	// Changes the desired distance only; TickComponent moves HoldDistance toward it at a constant, mass-scaled speed.
@@ -1075,9 +1137,12 @@ void UTOLGrabComponent::TickClientCarry(float DeltaTime)
 	FVector View; FRotator Rotation;
 	if (!IsValid(Held) || !GetPlayerView(View, Rotation) || TOLIsAxeInHand(GetOwner())) { ReleaseGrab(); return; }
 	// Waiting for more players: the camera stays free and no targets are sent (the server holds nothing yet).
-	if (!bLifted) { ShowShareHint(); return; }
+	if (!bLifted) { ForgetLocalShareGrip(Held); ShowShareHint(); return; }
 	UpdateHoldTarget(DeltaTime, View, Rotation, Held);
 	if (bLocalPredicting && Handle && Handle->GetGrabbedComponent() == Held) ApplyHandleTarget(DeltaTime);
+	// Shared carry: the log's copy is placed from the server's state and this player's hand (ATOLCutFragment::Tick).
+	if (ShareCount > 1 && !bLocalPredicting) RecordLocalShareGrip(Held, LocalGrabPoint, TargetLocation, GetWorld()->GetTimeSeconds());
+	else ForgetLocalShareGrip(Held);
 	// ~60 updates a second is plenty for the server's interpolating handle.
 	const double Now = GetWorld()->GetTimeSeconds();
 	if (Now - LastTargetSendTime >= 1.0 / 60.0)

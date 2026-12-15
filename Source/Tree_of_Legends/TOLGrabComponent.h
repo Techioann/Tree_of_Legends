@@ -68,17 +68,20 @@ public:
 	TObjectPtr<UInputAction> DistanceAction;
 	/** Change of the desired hold distance per mouse wheel notch. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Input", meta=(ClampMin="1"))
-	float WheelStepCm = 25.f;
+	float WheelStepCm = 10.f;
 	/** Linear speed at which the hold distance follows the wheel for a ReferenceMassKg object (slower when heavier). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Input", meta=(ClampMin="1"))
 	float HoldDistanceSpeed = 400.f;
 	/** Provisional prototype limits, independent of the Cutting material/mass configuration. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="1"))
 	float MaxGrabDistance = 450.f;
+	/** Hold distance from the eyes (first-person camera), mouse wheel range. User decision 02.12: 30-60 cm from the
+	 * camera, not 1-3 m away. Something grabbed further away glides in to this range (HoldDistanceSpeed).
+	 * The held body ignores pawns (BUG-001) and NearClipPlane is 2 cm, so close holds neither clip nor push the player. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="1"))
-	float MinHoldDistance = 120.f;
+	float MinHoldDistance = 30.f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="1"))
-	float MaxHoldDistance = 350.f;
+	float MaxHoldDistance = 60.f;
 	/** Mass one player can lift. Heavier objects need ceil(mass / KgPerPlayer) players holding them together. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Grab|Limits", meta=(ClampMin="0.01"))
 	float KgPerPlayer = 50.f;
@@ -180,6 +183,8 @@ public:
 	void RotateHeldObject(FVector2D MouseDelta);
 	UFUNCTION(BlueprintCallable, Category="Grab")
 	void AdjustHoldDistance(float DeltaCentimeters);
+	/** On grab: DesiredHoldDistance in the hand range, HoldDistance where the grab point is now (glides in). */
+	void StartHoldDistance(double DistanceFromView);
 
 private:
 	UPROPERTY(Transient)

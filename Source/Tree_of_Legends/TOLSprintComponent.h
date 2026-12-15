@@ -18,7 +18,12 @@ class UUserWidget;
  * - The HUD's "Stamina" and "Health" progress bars ease toward the real values instead of jumping.
  *
  * Binds its own input on the locally controlled pawn (like UTOLGrabComponent). UTOLSprintSubsystem adds it to
- * the player's character at runtime when the Blueprint has none; add it to B_Character to tune the values.
+ * every player character at runtime when the Blueprint has none; add it to B_Character to tune the values.
+ *
+ * Multiplayer: the server adds the component (replicated). The owning client decides when it sprints (stamina is
+ * local) and tells the server with ServerSetSprinting, so the server's copy of that player walks at the same speed.
+ * Before, only the client sped up: the host saw the sprinting client fall behind and jump forward with every move.
+ * The server refuses sprint speed while the player carries something (unless bAllowSprintWhileCarrying).
  */
 UCLASS(ClassGroup=(TOL), meta=(BlueprintSpawnableComponent))
 class TREE_OF_LEGENDS_API UTOLSprintComponent : public UActorComponent
@@ -77,6 +82,10 @@ public:
 	void SprintStarted() { SetSprintHeld(true); }
 	void SprintStopped() { SetSprintHeld(false); }
 
+	/** Owning client -> server: sprint speed on or off. The server applies it to its copy of the character. */
+	UFUNCTION(Server, Reliable)
+	void ServerSetSprinting(bool bOn);
+
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
@@ -85,6 +94,8 @@ private:
 	void BindInput();
 	void ApplySpeed(bool bOn);
 	void UpdateHud(float DeltaTime);
+	/** Server, for a player controlled on another machine: follow what the client reported. */
+	void TickRemoteOnServer();
 
 	/** BPC_PlayerStats (a Blueprint component) holding the stamina/health variables. */
 	TWeakObjectPtr<UActorComponent> Stats;
@@ -99,4 +110,9 @@ private:
 	float HudSearchCooldown = 0.f;
 	float ShownStamina = -1.f;
 	float ShownHealth = -1.f;
+	/** Server: sprint state the owning client reported. Client: the state last sent to the server. */
+	bool bRemoteSprinting = false;
+	bool bSentSprinting = false;
+	/** Server: the last refusal was logged (one line per refusal, not per frame). */
+	bool bLoggedRefusal = false;
 };

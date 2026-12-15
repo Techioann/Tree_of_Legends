@@ -42,7 +42,7 @@ namespace
 		return nullptr;
 	}
 
-	void ReadAxeRow(const FDataTableRowHandle& Handle, FText& OutName, int32& OutLevel)
+	void ReadAxeRow(const FDataTableRowHandle& Handle, FText& OutName, int32& OutLevel, float& InOutMaxDurability)
 	{
 		OutName = FText::FromName(Handle.RowName);
 		OutLevel = 0;
@@ -67,6 +67,13 @@ namespace
 			const void* V = P->ContainerPtrToValuePtr<void>(*Row);
 			OutLevel = P->IsFloatingPoint() ? FMath::RoundToInt(P->GetFloatingPointPropertyValue(V))
 				: int32(P->GetSignedIntPropertyValue(V));
+		}
+		// DT_Axe "Durability" = the durability a new axe of this row starts with, i.e. a full bar.
+		if (const FNumericProperty* P = CastField<FNumericProperty>(FindColumn(Struct, TEXT("durability"))))
+		{
+			const void* V = P->ContainerPtrToValuePtr<void>(*Row);
+			const double Max = P->IsFloatingPoint() ? P->GetFloatingPointPropertyValue(V) : double(P->GetSignedIntPropertyValue(V));
+			if (FMath::IsFinite(Max) && Max > 0.0) InOutMaxDurability = float(Max);
 		}
 	}
 
@@ -349,7 +356,7 @@ void UTOLAxeHud::SynchronizeProperties()
 			{
 				Out.bHasAxe = Cut->AxeData.DataTable && !Cut->AxeData.RowName.IsNone() &&
 					Cut->AxeData.DataTable->GetRowMap().Contains(Cut->AxeData.RowName);
-				if (Out.bHasAxe) ReadAxeRow(Cut->AxeData, Out.Name, Out.Level);
+				if (Out.bHasAxe) ReadAxeRow(Cut->AxeData, Out.Name, Out.Level, Out.MaxDurability);
 				Out.Durability = float(Cut->ToolDurability);
 				Out.MaxDurability = FMath::Max(Out.MaxDurability, Out.Durability);
 			}

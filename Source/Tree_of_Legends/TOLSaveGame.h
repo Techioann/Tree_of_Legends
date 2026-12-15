@@ -38,6 +38,9 @@ public:
 	UPROPERTY() double AxeDurability = 100.0;
 	/** For the slot list only (DT_Axe Name column, or the row name). */
 	UPROPERTY() FString AxeDisplayName;
+
+	/** Time of day (0..24 hours, ATOLTimeOfDay); -1 = saved before day and night existed. */
+	UPROPERTY() double TimeOfDayHours = -1.0;
 };
 
 /** What the save menu shows for a slot. */

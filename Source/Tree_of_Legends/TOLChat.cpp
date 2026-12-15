@@ -1,5 +1,6 @@
 #include "TOLChat.h"
 
+#include "Brushes/SlateNoResource.h"
 #include "Brushes/SlateRoundedBoxBrush.h"
 #include "Components/InputComponent.h"
 #include "Engine/Engine.h"
@@ -14,17 +15,28 @@
 #include "Styling/CoreStyle.h"
 #include "Styling/SlateTypes.h"
 #include "TOLNetLibrary.h"
+#include "Fonts/FontMeasure.h"
+#include "Framework/Text/TextLayout.h"
+#include "Rendering/SlateRenderer.h"
 #include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Input/SMultiLineEditableTextBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SCompoundWidget.h"
+#include "Widgets/SViewport.h"
 #include "Widgets/Text/STextBlock.h"
 
 namespace
 {
 	constexpr int32 MaxShownLines = 50;
+	// Chat box layout (Slate units). Message text wraps at an explicit width computed from these, not AutoWrapText:
+	// auto-wrap inside the scroll box measured a wider width than it got, so the end of long lines was clipped.
+	constexpr float ChatWidth = 520.f;
+	constexpr float PanelPadding = 10.f;
+	constexpr float ScrollBarReserve = 16.f;
+	constexpr float MinTextWidth = 120.f;
 	const FLinearColor SystemColor(1.f, .82f, .35f);
 	const FLinearColor TextColor(.97f, .97f, .97f);
 	const FLinearColor ShadowColor(0.f, 0.f, 0.f, .85f);
@@ -56,10 +68,15 @@ public:
 	TFunction<void()> OnCancel;
 	float VisibleSeconds = 8.f;
 	float FadeSeconds = 2.f;
+	/** The game viewport this box lives in; keyboard focus that lands there while the chat is open comes back. */
+	TWeakPtr<SWidget> GameViewportWidget;
 
 	void Construct(const FArguments&)
 	{
-		SetVisibility(EVisibility::SelfHitTestInvisible);
+		// Open: the whole screen belongs to the chat, so a mouse click lands here (and refocuses the input) instead of
+		// on the game viewport, which ignores every key in UI-only mode. Closed: clicks go through to the game.
+		SetVisibility(TAttribute<EVisibility>::CreateLambda([this]
+			{ return bOpen ? EVisibility::Visible : EVisibility::SelfHitTestInvisible; }));
 		PanelBrush = FSlateRoundedBoxBrush(FLinearColor(0.f, 0.f, 0.f, .5f), 8.f, FLinearColor(1.f, 1.f, 1.f, .08f), 1.f);
 		const FSlateBrush InputBrush = FSlateRoundedBoxBrush(FLinearColor(0.f, 0.f, 0.f, .62f), 6.f, FLinearColor(1.f, 1.f, 1.f, .12f), 1.f);
 		const FSlateBrush InputFocusBrush = FSlateRoundedBoxBrush(FLinearColor(0.f, 0.f, 0.f, .62f), 6.f, AccentColor, 1.f);
@@ -74,13 +91,21 @@ public:
 			.SetForegroundColor(FSlateColor(TextColor))
 			.SetFocusedForegroundColor(FSlateColor(FLinearColor::White))
 			.SetBackgroundColor(FSlateColor(FLinearColor::White));
+		// No scroll shadows: the default style draws a dark gradient bar at the top (content above) and bottom
+		// (scrolled up) edge. It ignores the line fade, so a long chat left a black bar on screen after closing.
+		ScrollStyle = FCoreStyle::Get().GetWidgetStyle<FScrollBoxStyle>("ScrollBox");
+		ScrollStyle
+			.SetTopShadowBrush(FSlateNoResource())
+			.SetBottomShadowBrush(FSlateNoResource())
+			.SetLeftShadowBrush(FSlateNoResource())
+			.SetRightShadowBrush(FSlateNoResource());
 		ChildSlot
 		.HAlign(HAlign_Left)
 		.VAlign(VAlign_Bottom)
 		.Padding(FMargin(24.f, 0.f, 0.f, 150.f))
 		[
 			SNew(SBox)
-			.WidthOverride(520.f)
+			.WidthOverride(ChatWidth)
 			.Visibility_Lambda([this] { return bOpen ? EVisibility::Visible : EVisibility::HitTestInvisible; })
 			[
 				SNew(SVerticalBox)
@@ -88,7 +113,7 @@ public:
 				[
 					SNew(SBorder)
 					.BorderImage_Lambda([this] { return bOpen ? &PanelBrush : FCoreStyle::Get().GetBrush("NoBorder"); })
-					.Padding(FMargin(10.f, 8.f))
+					.Padding(FMargin(PanelPadding, 8.f))
 					[
 						SNew(SVerticalBox)
 						+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 4.f)
@@ -105,6 +130,7 @@ public:
 							.MaxDesiredHeight(280.f)
 							[
 								SAssignNew(Scroll, SScrollBox)
+								.Style(&ScrollStyle)
 								.ScrollBarVisibility(EVisibility::Collapsed)
 								+ SScrollBox::Slot()
 								[
@@ -116,9 +142,14 @@ public:
 				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
 				[
-					SAssignNew(Input, SEditableTextBox)
+					// Multi-line so a long message wraps while typing instead of scrolling out of sight.
+					// Enter still sends (HandleInputKeyDown), it never inserts a new line.
+					SAssignNew(Input, SMultiLineEditableTextBox)
 					.Visibility_Lambda([this] { return bOpen ? EVisibility::Visible : EVisibility::Collapsed; })
 					.Style(&InputStyle)
+					.WrapTextAt(ChatWidth - 2.f * InputStyle.Padding.Left - 4.f)
+					.WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
+					.ModiferKeyForNewLine(EModifierKey::Shift)
 					.HintText(INVTEXT("Type a message - Enter to send, Esc to close"))
 					.OnKeyDownHandler(this, &STOLChatBox::HandleInputKeyDown)
 					.OnTextChanged(this, &STOLChatBox::HandleTextChanged)
@@ -127,7 +158,7 @@ public:
 		];
 	}
 
-	TSharedPtr<SEditableTextBox> GetInput() const { return Input; }
+	TSharedPtr<SMultiLineEditableTextBox> GetInput() const { return Input; }
 
 	void SetOpen(bool bInOpen)
 	{
@@ -136,6 +167,8 @@ public:
 		if (!bOpen) Input->SetText(FText::GetEmpty());
 		Scroll->SetScrollBarVisibility(bOpen ? EVisibility::Visible : EVisibility::Collapsed);
 		Scroll->ScrollToEnd();
+		ScrollToEndFrames = 3;
+		FocusFrames = bOpen ? 10 : 0;
 	}
 
 	void AddLine(const FTOLChatLine& Line, double Time)
@@ -143,19 +176,27 @@ public:
 		// Medium = slightly bolder than Regular; names in Bold.
 		const FSlateFontInfo Font = ChatFont("Medium", 14);
 		const FSlateFontInfo NameFont = ChatFont("Bold", 14);
+		const FString NameText = Line.Sender + TEXT(": ");
+		float NameWidth = 0.f;
 		TSharedRef<SHorizontalBox> Row = SNew(SHorizontalBox);
 		if (!Line.bSystem)
 		{
+			if (FSlateApplication::IsInitialized() && FSlateApplication::Get().GetRenderer())
+				NameWidth = FSlateApplication::Get().GetRenderer()->GetFontMeasureService()->Measure(NameText, NameFont).X;
 			Row->AddSlot().AutoWidth().VAlign(VAlign_Top)
 			[
-				SNew(STextBlock).Font(NameFont).Text(FText::FromString(Line.Sender + TEXT(": ")))
+				SNew(STextBlock).Font(NameFont).Text(FText::FromString(NameText))
 				.ColorAndOpacity(NameColor(Line.Sender)).ShadowOffset(FVector2D(1.f, 1.f))
 				.ShadowColorAndOpacity(ShadowColor)
 			];
 		}
+		// Room left for the message in the panel (scroll bar space kept free so opening the chat does not re-wrap).
+		const float TextWidth = FMath::Max(MinTextWidth, ChatWidth - 2.f * PanelPadding - ScrollBarReserve - NameWidth);
 		Row->AddSlot().FillWidth(1.f)
 		[
-			SNew(STextBlock).Font(Font).AutoWrapText(true)
+			// Per-character wrapping as a fallback, so a long word without spaces is broken instead of cut off.
+			SNew(STextBlock).Font(Font).WrapTextAt(TextWidth)
+			.WrappingPolicy(ETextWrappingPolicy::AllowPerCharacterWrapping)
 			.Text(FText::FromString(Line.bSystem ? TEXT("• ") + Line.Text : Line.Text))
 			.ColorAndOpacity(Line.bSystem ? SystemColor : TextColor).ShadowOffset(FVector2D(1.f, 1.f))
 			.ShadowColorAndOpacity(ShadowColor)
@@ -172,6 +213,50 @@ public:
 		];
 		while (LinesBox->NumSlots() > MaxShownLines) LinesBox->RemoveSlot(LinesBox->GetSlot(0).GetWidget());
 		Scroll->ScrollToEnd();
+		ScrollToEndFrames = 3;
+	}
+
+	virtual void Tick(const FGeometry& Geometry, const double CurrentTime, const float DeltaTime) override
+	{
+		SCompoundWidget::Tick(Geometry, CurrentTime, DeltaTime);
+		// The input line is collapsed until the chat opens, so focusing it in the same frame (OpenChat) can miss:
+		// the game is already in UI-only mode and every key (Enter, Esc, movement) would go nowhere.
+		// Keep giving it keyboard focus for the first frames after opening, until it has it.
+		// Later, while open: if focus went back to the game viewport (a mouse click) or to nothing, take it back too.
+		// Focus in other windows (editor panels in PIE) is left alone.
+		if (bOpen && !Input->HasKeyboardFocus())
+		{
+			FSlateApplication& Slate = FSlateApplication::Get();
+			const TSharedPtr<SWidget> Focused = Slate.GetKeyboardFocusedWidget();
+			const TSharedPtr<SWidget> Game = GameViewportWidget.Pin();
+			const bool bFocusInGame = Game.IsValid() && (Game->HasKeyboardFocus() || Game->HasFocusedDescendants());
+			if (FocusFrames > 0 || !Focused.IsValid() || bFocusInGame)
+				Slate.SetKeyboardFocus(Input, EFocusCause::SetDirectly);
+		}
+		if (FocusFrames > 0) --FocusFrames;
+		// A new line's final height is known only after layout, so keep the newest line in view for a few frames.
+		// While closed (no scroll bar, player can't scroll) always stay at the bottom.
+		if (!bOpen || ScrollToEndFrames > 0)
+		{
+			Scroll->ScrollToEnd();
+			if (ScrollToEndFrames > 0) --ScrollToEndFrames;
+		}
+	}
+
+	virtual FReply OnMouseButtonDown(const FGeometry& Geometry, const FPointerEvent& Event) override
+	{
+		if (!bOpen) return FReply::Unhandled();
+		return FReply::Handled().SetUserFocus(Input.ToSharedRef(), EFocusCause::Mouse);
+	}
+
+	virtual FReply OnMouseButtonUp(const FGeometry& Geometry, const FPointerEvent& Event) override
+	{
+		return bOpen ? FReply::Handled() : FReply::Unhandled();
+	}
+
+	virtual FReply OnMouseButtonDoubleClick(const FGeometry& Geometry, const FPointerEvent& Event) override
+	{
+		return OnMouseButtonDown(Geometry, Event);
 	}
 
 	virtual FReply OnKeyUp(const FGeometry& Geometry, const FKeyEvent& Event) override
@@ -210,16 +295,21 @@ private:
 
 	void HandleTextChanged(const FText& Text)
 	{
+		// One-line messages: new lines (Shift+Enter, paste) become spaces; length limited as before.
 		const FString String = Text.ToString();
-		if (String.Len() > UTOLChatSubsystem::MaxMessageLength)
-			Input->SetText(FText::FromString(String.Left(UTOLChatSubsystem::MaxMessageLength)));
+		FString Clean = String.Replace(TEXT("\r\n"), TEXT(" ")).Replace(TEXT("\r"), TEXT(" ")).Replace(TEXT("\n"), TEXT(" "));
+		if (Clean.Len() > UTOLChatSubsystem::MaxMessageLength) Clean.LeftInline(UTOLChatSubsystem::MaxMessageLength);
+		if (Clean != String) Input->SetText(FText::FromString(Clean));
 	}
 
 	TSharedPtr<SScrollBox> Scroll;
 	TSharedPtr<SVerticalBox> LinesBox;
-	TSharedPtr<SEditableTextBox> Input;
+	TSharedPtr<SMultiLineEditableTextBox> Input;
+	int32 ScrollToEndFrames = 0;
+	int32 FocusFrames = 0;
 	FSlateBrush PanelBrush;
 	FEditableTextBoxStyle InputStyle;
+	FScrollBoxStyle ScrollStyle;
 	FKey PendingKey;
 	bool bOpen = false;
 };
@@ -385,6 +475,7 @@ void UTOLChatComponent::SetupLocalUI()
 	Box = SNew(STOLChatBox);
 	Box->VisibleSeconds = VisibleSeconds;
 	Box->FadeSeconds = FadeSeconds;
+	Box->GameViewportWidget = Viewport->GetGameViewportWidget();
 	TWeakObjectPtr<UTOLChatComponent> WeakThis(this);
 	Box->OnSubmit = [WeakThis](const FString& Text) { if (WeakThis.IsValid()) WeakThis->HandleBoxSubmit(Text); };
 	Box->OnCancel = [WeakThis] { if (WeakThis.IsValid()) WeakThis->CloseChat(); };
@@ -436,6 +527,8 @@ void UTOLChatComponent::OpenChat()
 	FInputModeUIOnly Mode;
 	Mode.SetWidgetToFocus(Box->GetInput());
 	Controller->SetInputMode(Mode);
+	// Mouse pointer visible while typing (clicks anywhere keep the focus in the input line; see STOLChatBox).
+	Controller->SetShowMouseCursor(true);
 	FSlateApplication::Get().SetKeyboardFocus(Box->GetInput(), EFocusCause::SetDirectly);
 }
 
@@ -446,6 +539,7 @@ void UTOLChatComponent::CloseChat()
 	if (Box) Box->SetOpen(false);
 	if (APlayerController* Controller = GetController())
 	{
+		Controller->SetShowMouseCursor(false);
 		Controller->SetInputMode(FInputModeGameOnly());
 		FSlateApplication::Get().SetAllUserFocusToGameViewport();
 	}

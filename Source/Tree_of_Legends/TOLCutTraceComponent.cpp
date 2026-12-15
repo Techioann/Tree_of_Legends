@@ -1,6 +1,7 @@
 #include "TOLCutTraceComponent.h"
 #include "Net/UnrealNetwork.h"
 #include "TOLHand.h"
+#include "TOLCenterHint.h"
 #include "Algo/Reverse.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "TOLCutFragment.h"
@@ -1153,6 +1154,36 @@ bool UTOLCutTraceComponent::TraceCutFromPlayerView(FTOLCutTraceResult& OutResult
 	const FVector Direction = ViewRotation.Vector();
 	const FVector TraceEnd = TraceStart + Direction * FMath::Max(TraceDistance, 1.0f);
 
+	// Hint for the local player: a tree whose DT_Tree "Required Axe Level" is above the axe's "Require Level"
+	// cannot really be cut (progress x WeakToolEfficiency per missing level, extra wear breaks the axe first).
+	// Resolved locally on every machine (the client has no TreeData on replicated trees, so it uses the mesh profile).
+	auto HintIfAxeTooWeak=[this,Pawn](const FHitResult& Hit)
+	{
+		if (!Hit.bBlockingHit || !TOLIsAxeInHand(Pawn)) return;
+		AActor* Actor=Hit.GetActor();
+		FDataTableRowHandle Row;
+		if (const UTOLCutMeshData* Data=Actor ? Actor->FindComponentByClass<UTOLCutMeshData>() : nullptr)
+			if (Data->TreeData.DataTable && !Data->TreeData.RowName.IsNone()) Row=Data->TreeData;
+		if (!Row.DataTable)
+		{
+			const UStaticMeshComponent* Source=Cast<UStaticMeshComponent>(Hit.GetComponent());
+			if (!Source && Actor && Actor->FindComponentByClass<UTOLCutMeshData>())
+				Source=Actor->FindComponentByClass<UStaticMeshComponent>(); // active tree: its hidden source mesh
+			const int32 Index=Source ? ResolveTreeProfileIndex(Source->GetStaticMesh()) : INDEX_NONE;
+			if (Index==INDEX_NONE) return;
+			Row=DormantTreeProfiles[Index].TreeData.DataTable ? DormantTreeProfiles[Index].TreeData : DefaultTreeData;
+		}
+		double ToolLevel=0.0, RequiredLevel=0.0;
+		if (!ReadRowNumber(AxeData,TEXT("requirelevel"),ToolLevel) ||
+			!ReadRowNumber(Row,TEXT("requiredaxelevel"),RequiredLevel) || RequiredLevel<=ToolLevel) return;
+		UE_LOG(LogTemp, Display, TEXT("Cutting: axe too weak for %s (%s): needs axe level %d, axe %s is level %d."),
+			*GetNameSafe(Actor),*Row.RowName.ToString(),FMath::RoundToInt(RequiredLevel),*AxeData.RowName.ToString(),
+			FMath::RoundToInt(ToolLevel));
+		UTOLCenterHint::Show(Pawn,FText::Format(NSLOCTEXT("TOLCutting","AxeTooWeak",
+			"Can't cut this tree - needs axe LVL {0}  (yours: LVL {1})"),
+			FText::AsNumber(FMath::RoundToInt(RequiredLevel)),FText::AsNumber(FMath::RoundToInt(ToolLevel))),2.5f);
+	};
+
 	if (GetOwnerRole() != ROLE_Authority)
 	{
 		// Multiplayer client: the server traces the same view, cuts, and replicates the result. Here only the
@@ -1166,11 +1197,14 @@ bool UTOLCutTraceComponent::TraceCutFromPlayerView(FTOLCutTraceResult& OutResult
 		{
 			ComputeCutPlaneFromHit(Hit, OutResult);
 			OutResult.Hit = Hit;
+			HintIfAxeTooWeak(Hit);
 		}
 		OnCutTraceCompleted.Broadcast(OutResult);
 		return OutResult.bValidTreeHit;
 	}
-	return TraceAndChop(TraceStart, TraceEnd, OutResult);
+	const bool bValid=TraceAndChop(TraceStart, TraceEnd, OutResult);
+	HintIfAxeTooWeak(OutResult.Hit);
+	return bValid;
 }
 
 void UTOLCutTraceComponent::ServerChop_Implementation(FVector_NetQuantize100 TraceStart, FVector_NetQuantizeNormal Direction)
@@ -1352,9 +1386,107 @@ void UTOLCutTraceComponent::ServerBuyAxe_Implementation(FDataTableRowHandle Row)
 		UE_LOG(LogTemp, Display, TEXT("Shop: %s can't afford %s (%.2f / %.2f)."),*GetNameSafe(GetOwner()),*Row.RowName.ToString(),Money,Cost);
 		return;
 	}
-	if (!EquipAxe(Row,NewAxeDurability)) return;
+	// A new axe starts with the row's "Durability" column (DT_Axe); NewAxeDurability is the fallback.
+	double StartDurability=NewAxeDurability, RowDurability=0.0;
+	if (ReadRowNumber(Row,TEXT("durability"),RowDurability) && RowDurability>0.0) StartDurability=RowDurability;
+	if (!EquipAxe(Row,StartDurability)) return;
 	if (Cost>0.0) WriteStatValue(Stats,MoneyStatName,Money-Cost);
 	UE_LOG(LogTemp, Display, TEXT("Shop: %s bought %s for %.2f."),*GetNameSafe(GetOwner()),*Row.RowName.ToString(),Cost);
+}
+
+double UTOLCutTraceComponent::GetAxeMaxDurability() const
+{
+	double RowDurability=0.0;
+	if (ReadRowNumber(AxeData,TEXT("durability"),RowDurability) && RowDurability>0.0) return RowDurability;
+	return NewAxeDurability;
+}
+
+double UTOLCutTraceComponent::GetAxeRepairCost() const
+{
+	// DT_Axe "Repair Cost" is the price of a full repair (durability 0). The player pays only for the missing part:
+	// Iron 5$ -> durability 50/100 costs 2.50$, 99/100 costs 0.05$. Rounded up to whole cents, so a worn axe is never free.
+	double FullCost=0.0;
+	ReadRowNumber(AxeData,TEXT("repaircost"),FullCost);
+	if (!(FullCost>0.0)) return 0.0;
+	const double MaxDurability=GetAxeMaxDurability();
+	const double Missing=MaxDurability>0.0 && FMath::IsFinite(ToolDurability) ?
+		FMath::Clamp(1.0-ToolDurability/MaxDurability,0.0,1.0) : 1.0;
+	return FMath::Max(0.0,FMath::CeilToDouble(FullCost*Missing*100.0-1e-6)/100.0);
+}
+
+void UTOLCutTraceComponent::RepairAxe()
+{
+	if (GetOwnerRole()==ROLE_Authority) ServerRepairAxe_Implementation();
+	else ServerRepairAxe();
+}
+
+void UTOLCutTraceComponent::ServerRepairAxe_Implementation()
+{
+	if (!AxeData.DataTable || AxeData.RowName.IsNone() || !AxeData.DataTable->FindRowUnchecked(AxeData.RowName))
+	{
+		UE_LOG(LogTemp, Display, TEXT("Repair rejected: %s has no axe."),*GetNameSafe(GetOwner()));
+		return;
+	}
+	const double MaxDurability=GetAxeMaxDurability();
+	if (FMath::IsFinite(ToolDurability) && ToolDurability>=MaxDurability-0.0001)
+	{
+		UE_LOG(LogTemp, Display, TEXT("Repair rejected: %s's %s is not damaged (%.1f / %.1f)."),
+			*GetNameSafe(GetOwner()),*AxeData.RowName.ToString(),ToolDurability,MaxDurability);
+		return;
+	}
+	const double Cost=GetAxeRepairCost();
+	UActorComponent* Stats=FindPlayerStats(GetOwner());
+	double Money=0.0;
+	if (Cost>0.0 && (!Stats || !ReadStatValue(Stats,MoneyStatName,Money) || Money+0.0001<Cost))
+	{
+		UE_LOG(LogTemp, Display, TEXT("Repair rejected: %s can't afford %s (%.2f / %.2f)."),
+			*GetNameSafe(GetOwner()),*AxeData.RowName.ToString(),Money,Cost);
+		return;
+	}
+	const double Before=ToolDurability;
+	ToolDurability=MaxDurability;
+	if (Cost>0.0) WriteStatValue(Stats,MoneyStatName,Money-Cost);
+	UE_LOG(LogTemp, Display, TEXT("Shop: %s repaired %s (%.1f -> %.1f) for %.2f."),
+		*GetNameSafe(GetOwner()),*AxeData.RowName.ToString(),Before,MaxDurability,Cost);
+}
+
+void UTOLCutTraceComponent::GetShopSlotState(FDataTableRowHandle Row, FText& ButtonText, bool& bEnabled) const
+{
+	ButtonText=FText::FromString(TEXT("BUY"));
+	bEnabled=false;
+	if (!Row.DataTable || Row.RowName.IsNone() || !Row.DataTable->FindRowUnchecked(Row.RowName)) return;
+	double Money=0.0;
+	const UActorComponent* Stats=FindPlayerStats(GetOwner());
+	const bool bHasMoney=Stats && ReadStatValue(Stats,MoneyStatName,Money);
+	const bool bEquipped=Row.RowName==AxeData.RowName && (!AxeData.DataTable || Row.DataTable==AxeData.DataTable);
+	if (bEquipped)
+	{
+		if (FMath::IsFinite(ToolDurability) && ToolDurability>=GetAxeMaxDurability()-0.0001)
+		{
+			ButtonText=FText::FromString(TEXT("EQUIPPED"));
+			return;
+		}
+		const double Cost=GetAxeRepairCost();
+		// Fixed "5" / "2.50" (culture-independent, the editor culture would print "2,5").
+		const FString Price=FMath::IsNearlyEqual(Cost,FMath::RoundToDouble(Cost),1e-6) ?
+			FString::Printf(TEXT("%lld"),static_cast<long long>(FMath::RoundToDouble(Cost))) : FString::Printf(TEXT("%.2f"),Cost);
+		ButtonText=Cost>0.0 ? FText::FromString(FString::Printf(TEXT("REPAIR $%s"),*Price))
+			: FText::FromString(TEXT("REPAIR FREE"));
+		bEnabled=Cost<=0.0 || (bHasMoney && Money+0.0001>=Cost);
+		return;
+	}
+	double Cost=0.0;
+	ReadRowNumber(Row,TEXT("cost"),Cost);
+	Cost=FMath::Max(0.0,Cost);
+	ButtonText=FText::FromString(Cost>0.0 ? TEXT("BUY") : TEXT("FREE"));
+	bEnabled=Cost<=0.0 || (bHasMoney && Money+0.0001>=Cost);
+}
+
+void UTOLCutTraceComponent::ShopSlotPressed(FDataTableRowHandle Row)
+{
+	const bool bEquipped=Row.RowName==AxeData.RowName && (!AxeData.DataTable || Row.DataTable==AxeData.DataTable);
+	if (bEquipped) RepairAxe();
+	else BuyAxe(Row);
 }
 
 bool UTOLCutTraceComponent::SetDormantTreeUnitPrice(UStaticMesh* Model,int64 PricePerM3Minor)

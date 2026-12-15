@@ -21,13 +21,15 @@ void UTOLSprintSubsystem::Tick(float DeltaTime)
 	if (SinceCheck<0.25f) return;
 	SinceCheck=0.f;
 	UWorld* World=GetWorld();
-	if (!World) return;
+	// Clients get the server's component by replication (adding one here too would apply the sprint factor twice).
+	if (!World || World->GetNetMode()==NM_Client) return;
 	for (FConstPlayerControllerIterator It=World->GetPlayerControllerIterator(); It; ++It)
 	{
 		APlayerController* Controller=It->Get();
-		ACharacter* Character=Controller && Controller->IsLocalController() ? Cast<ACharacter>(Controller->GetPawn()) : nullptr;
+		ACharacter* Character=Controller ? Cast<ACharacter>(Controller->GetPawn()) : nullptr;
 		if (!Character || Character->FindComponentByClass<UTOLSprintComponent>()) continue;
 		UTOLSprintComponent* Sprint=NewObject<UTOLSprintComponent>(Character,TEXT("Sprint"));
+		Sprint->SetIsReplicated(true);
 		Character->AddInstanceComponent(Sprint);
 		Sprint->RegisterComponent();
 	}

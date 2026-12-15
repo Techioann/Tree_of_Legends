@@ -11,6 +11,8 @@
 #include "UObject/ConstructorHelpers.h"
 #include "UObject/UnrealType.h"
 
+DEFINE_LOG_CATEGORY_STATIC(LogTOLSprint, Log, All);
+
 namespace
 {
 	// BPC_PlayerStats is a Blueprint component; its variables are read and written by name.
@@ -68,6 +70,8 @@ namespace
 UTOLSprintComponent::UTOLSprintComponent()
 {
 	PrimaryComponentTick.bCanEverTick=true;
+	// The server creates it for every player; the owning client gets its copy by replication and reports its sprint.
+	SetIsReplicatedByDefault(true);
 	static ConstructorHelpers::FObjectFinder<UInputAction> Sprint(TEXT("/Game/Inputs/Keys/IA_Sprint.IA_Sprint"));
 	if (Sprint.Succeeded()) SprintAction=Sprint.Object;
 }
@@ -139,7 +143,13 @@ void UTOLSprintComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 {
 	Super::TickComponent(DeltaTime,TickType,ThisTickFunction);
 	const APawn* Pawn=Cast<APawn>(GetOwner());
-	if (!Pawn || !Pawn->IsLocallyControlled()) { StopSprintSpeed(); return; }
+	if (!Pawn) { StopSprintSpeed(); return; }
+	if (!Pawn->IsLocallyControlled())
+	{
+		if (GetOwnerRole()==ROLE_Authority && Pawn->GetController()) TickRemoteOnServer();
+		else StopSprintSpeed();
+		return;
+	}
 	BindInput();
 
 	if (!Stats.IsValid())
@@ -176,6 +186,12 @@ void UTOLSprintComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	}
 	ApplySpeed(bSprinting);
 	if (bAirborne && !bSprinting) LimitUnpaidAirSpeed(*Move,DeltaTime);
+	// Client: the server moves its own copy of this character with the same speed (see ServerSetSprinting).
+	if (GetOwnerRole()!=ROLE_Authority && bSpeedApplied!=bSentSprinting)
+	{
+		bSentSprinting=bSpeedApplied;
+		ServerSetSprinting(bSpeedApplied);
+	}
 	UpdateHud(DeltaTime);
 }
 
@@ -210,4 +226,33 @@ void UTOLSprintComponent::UpdateHud(float DeltaTime)
 	};
 	Ease(StaminaBar.Get(),ShownStamina,StaminaName,MaxStaminaName);
 	Ease(HealthBar.Get(),ShownHealth,HealthName,MaxHealthName);
+}
+
+void UTOLSprintComponent::ServerSetSprinting_Implementation(bool bOn)
+{
+	bRemoteSprinting=bOn;
+	bLoggedRefusal=false;
+	UE_LOG(LogTOLSprint,Verbose,TEXT("Sprint: %s reports sprint %s."),*GetNameSafe(GetOwner()),bOn ? TEXT("on") : TEXT("off"));
+	// Now, not at the next tick: the client's moves after this message (same channel, in order) are already sprints.
+	const APawn* Pawn=Cast<APawn>(GetOwner());
+	if (Pawn && !Pawn->IsLocallyControlled()) TickRemoteOnServer();
+}
+
+void UTOLSprintComponent::TickRemoteOnServer()
+{
+	// Stamina, input and the ground check run on the owning client; the server only mirrors the result, so its copy
+	// moves as fast as the client's (client-side movement decides the position, a slower copy is snapped forward).
+	bool bAllowed=bRemoteSprinting;
+	if (bAllowed && !bAllowSprintWhileCarrying)
+		if (const UTOLGrabComponent* Grab=GetOwner()->FindComponentByClass<UTOLGrabComponent>(); Grab && Grab->HeldComponent)
+		{
+			bAllowed=false;
+			if (!bLoggedRefusal)
+			{
+				UE_LOG(LogTOLSprint,Log,TEXT("Sprint rejected: %s is carrying %s."),*GetNameSafe(GetOwner()),*GetNameSafe(Grab->HeldComponent->GetOwner()));
+				bLoggedRefusal=true;
+			}
+		}
+	bSprinting=bAllowed;
+	ApplySpeed(bAllowed);
 }

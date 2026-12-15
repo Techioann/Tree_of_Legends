@@ -15,6 +15,7 @@
 #include "Materials/MaterialInterface.h"
 #include "Misc/PackageName.h"
 #include "TOLCutTraceComponent.h"
+#include "TOLTimeOfDay.h"
 #include "TOLWorldSave.h"
 #include "UObject/UnrealType.h"
 #include "WorldPartition/WorldPartitionSubsystem.h"
@@ -206,6 +207,7 @@ bool UTOLSaveSubsystem::SaveToSlot(int32 SlotIndex, FText& OutError)
 	Save->PlayTimeSeconds = GetPlayTime();
 	Save->PlayerTransform = Pawn->GetActorTransform();
 	Save->ControlRotation = Pawn->GetControlRotation();
+	if (const ATOLTimeOfDay* Time = ATOLTimeOfDay::Get(GetGameWorld())) Save->TimeOfDayHours = Time->GetHours();
 	for (const FName& Name : SavedStatNames)
 	{
 		double Value = 0.0;
@@ -438,6 +440,8 @@ bool UTOLSaveSubsystem::ApplyPending(APawn* Pawn)
 	if (!Save || !Stats) return false;
 
 	for (const TPair<FName, double>& Stat : Save->Stats) WriteStat(Stats, Stat.Key, Stat.Value);
+	if (Save->TimeOfDayHours >= 0.0 && Pawn->HasAuthority())
+		if (ATOLTimeOfDay* Time = UTOLTimeOfDaySubsystem::GetOrSpawn(Pawn->GetWorld())) Time->SetHours(Save->TimeOfDayHours);
 
 	if (UTOLCutTraceComponent* CutTrace = Pawn->FindComponentByClass<UTOLCutTraceComponent>())
 		if (!Save->AxeRow.IsNone() && CutTrace->AxeData.DataTable)

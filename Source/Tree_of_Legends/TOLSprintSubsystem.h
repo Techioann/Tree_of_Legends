@@ -5,8 +5,8 @@
 #include "TOLSprintSubsystem.generated.h"
 
 /**
- * Gives every locally controlled player character a UTOLSprintComponent at runtime (game and PIE worlds only),
- * unless its Blueprint already has one. Keeps sprint working without editing B_Character.
+ * Gives every player character a UTOLSprintComponent at runtime (game and PIE worlds only), unless its Blueprint
+ * already has one. Runs on the server / standalone only; clients receive the component by replication. Keeps sprint working without editing B_Character.
  */
 UCLASS()
 class TREE_OF_LEGENDS_API UTOLSprintSubsystem : public UTickableWorldSubsystem
