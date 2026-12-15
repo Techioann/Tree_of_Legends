@@ -25,6 +25,7 @@
 #include "Interfaces/OnlineIdentityInterface.h"
 #include "Interfaces/OnlinePresenceInterface.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/PackageName.h"
 #include "Online/OnlineSessionNames.h"
 #include "OnlineSubsystem.h"
 #include "OnlineSubsystemUtils.h"
@@ -139,6 +140,17 @@ UTOLSessionSubsystem* UTOLSessionSubsystem::Get(const UObject* WorldContext)
 void UTOLSessionSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	// L_World_V2 is the game map. GameMap is a saved setting, so players who hosted before still have the
+	// old map (/Game/Maps/World) in GameUserSettings.ini: move them over, and fall back if the map is missing.
+	{
+		static const TCHAR* DefaultGameMap = TEXT("/Game/Maps/L_World_V2");
+		if (GameMap.IsEmpty() || GameMap == TEXT("/Game/Maps/World") || !FPackageName::DoesPackageExist(GameMap))
+		{
+			UE_LOG(LogTOLSession, Log, TEXT("Game map %s -> %s."), *GameMap, DefaultGameMap);
+			GameMap = DefaultGameMap;
+			SaveConfig();
+		}
+	}
 	PreLoginHandle = FGameModeEvents::GameModePreLoginEvent.AddUObject(this, &UTOLSessionSubsystem::OnPreLogin);
 	PostLoadHandle = FCoreUObjectDelegates::PostLoadMapWithWorld.AddUObject(this, &UTOLSessionSubsystem::OnPostLoadMap);
 	if (GEngine)
