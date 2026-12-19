@@ -10,7 +10,10 @@ while (o < png.length) { const len = png.readUInt32BE(o), type = png.toString('a
 const raw = zlib.inflateSync(Buffer.concat(idat)), RB = 1 + RES * 2;
 const PX = lay.SIZE / (RES - 1), HALF = lay.SIZE / 2, SPAN = lay.maxH - lay.minH;
 const hv = (i, j) => { i = Math.max(0, Math.min(RES - 1, i)); j = Math.max(0, Math.min(RES - 1, j)); return raw.readUInt16BE(j * RB + 1 + i * 2) / 65535 * SPAN; };
+// The imported Mesh Terrain maps RES pixels (not RES-1) onto SIZE, about the centre: measured 19.12.2026 with SampleTerrain.py (slope error 35 -> 4.5 cm).
+const KM = RES / (RES - 1);
 function groundCm(xcm, ycm) {
+  xcm *= KM; ycm *= KM;
   const fx = (xcm / 100 + HALF) / PX, fy = (ycm / 100 + HALF) / PX, i = Math.floor(fx), j = Math.floor(fy), a = fx - i, b = fy - j;
   return 100 * ((hv(i, j) * (1 - a) + hv(i + 1, j) * a) * (1 - b) + (hv(i, j + 1) * (1 - a) + hv(i + 1, j + 1) * a) * b); }
 function slopeDeg(xcm, ycm) {

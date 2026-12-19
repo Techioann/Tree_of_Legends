@@ -44,6 +44,7 @@ try:
         zs = [t.translation.z for l in chunks[k].values() for t in l]
         act = eas.spawn_actor_from_class(unreal.Actor, unreal.Vector((k[0] + .5) * CHUNK, (k[1] + .5) * CHUNK, min(zs)), unreal.Rotator(0, 0, 0))
         act.set_actor_label('Forest_%d_%d' % k); act.set_folder_path(FOLDER)
+        act.root_component.set_mobility(unreal.ComponentMobility.STATIC)   # else Static HISMs lose their attachment on map load
         for key, lst in chunks[k].items():
             T = types[key]
             c = add_component(act, unreal.HierarchicalInstancedStaticMeshComponent)

@@ -121,6 +121,7 @@ try:
             zs = [t.translation.z for lst in chunks[k].values() for t in lst]
             act = eas.spawn_actor_from_class(unreal.Actor, unreal.Vector((k[0] + .5) * CHUNK, (k[1] + .5) * CHUNK, min(zs)), unreal.Rotator(0, 0, 0))
             act.set_actor_label('Details_%d_%d' % k); act.set_folder_path(FOLDER)
+            act.root_component.set_mobility(unreal.ComponentMobility.STATIC)   # else Static HISMs lose their attachment on map load
             for ii, lst in chunks[k].items():
                 it = pts['items'][ii]
                 mesh = unreal.load_asset(DST + '/' + it['mesh'])

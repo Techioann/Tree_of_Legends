@@ -52,11 +52,13 @@ if 'Home' in byl:
     gate = math.atan2(15000 - o.y, 0 - o.x)
     n = int(2 * math.pi * R / 250)
     prev = None
+    g0 = None
     for i in range(n + 1):
         a = i / n * 2 * math.pi
         da = abs((a - gate + math.pi) % (2 * math.pi) - math.pi)
         x, y = o.x + math.cos(a) * R, o.y + math.sin(a) * R
-        g = ground(x, y)
+        g = g0 if i == n else ground(x, y)   # closing segment: a new trace would hit the top of post 0
+        if i == 0: g0 = g
         if da < 300 / R or g is None: prev = None; continue
         if i < n: spawn(post, 'FencePost_%d' % i, x, y, g - 30, 0, (1, 1, 1.05))
         if prev:

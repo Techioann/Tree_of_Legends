@@ -32,8 +32,7 @@ function icosphere(sub) {
   for (let s = 0; s < sub; s++) { const cache = {}, mid = (a, b) => { const k = a < b ? a + '_' + b : b + '_' + a; if (cache[k] !== undefined) return cache[k];
       const m = V[a].map((x, i) => (x + V[b][i]) / 2), l = Math.hypot(...m); V.push(m.map(x => x / l)); return cache[k] = V.length - 1; };
     const F2 = []; for (const [a, b, c] of F) { const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a); F2.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]); } F = F2; }
-  // icosahedron above is wound clockwise seen from outside -> flip to CCW
-  return { V, F: F.map(([a, b, c]) => [a, c, b]) };
+  return { V, F };   // the list above is already CCW seen from outside (flipping it turned rocks and bushes inside out)
 }
 function hash3(x, y, z, s) { let h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(z, 2147483647) + Math.imul(s, 1274126177); h = Math.imul(h ^ h >>> 13, 1274126177); return ((h ^ h >>> 16) >>> 0) / 4294967296; }
 function vnoise(x, y, z, s) { const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z), fx = x - xi, fy = y - yi, fz = z - zi, sm = t => t * t * (3 - 2 * t);
