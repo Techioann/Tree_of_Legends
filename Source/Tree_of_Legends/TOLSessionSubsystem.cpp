@@ -833,6 +833,19 @@ void UTOLSessionSubsystem::OnPostLoadMap(UWorld* World)
 void UTOLSessionSubsystem::OnTravelFailure(UWorld* World, ETravelFailure::Type Type, const FString& Error)
 {
 	if (World && World->GetGameInstance() != GetGameInstance()) return;
+	if (bHosting && !bJoining)
+	{
+		// Our own game did not open (e.g. its map is missing from the packaged build): nobody lost a connection.
+		UE_LOG(LogTOLSession, Error, TEXT("Could not open the game map %s (%s): %s"),
+			*(PendingMap.IsEmpty() ? GameMap : PendingMap), ETravelFailure::ToString(Type), *Error);
+		bHosting = false;
+		HideLostBanner();
+		UnseenTitle = INVTEXT("Could not start the game");
+		SetStatus(INVTEXT("The game map could not be opened. It may be missing from this version of the game."), true);
+		bUnseenError = true;
+		DestroySessionThen(nullptr);
+		return;
+	}
 	HandleConnectionError(Error, true);
 }
 
